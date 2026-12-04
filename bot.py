@@ -3,7 +3,7 @@
 Бот ВК для склада: заявки на списание (с фото), расходники, вопросы,
 срочность заявок, запросы информации от админа с ответом и фото,
 комментарий администратора при согласовании/отклонении заявки.
-Версия: 3.4 (состояние диалогов в БД, тип заявки в кнопках срочности, лог)
+Версия: 3.6 (состояние в БД, фото через пересылку, защита от пустых решений)
 """
 
 import os
@@ -76,20 +76,33 @@ def get_state(user_id):
     return None
 
 def set_state(user_id, st):
-    db.execute(
-        "INSERT INTO bot_state (user_id, data) VALUES (?,?) "
-        "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
-        (user_id, json.dumps(st, ensure_ascii=False)),
-    )
-    db.commit()
+    try:
+        db.execute(
+            "INSERT INTO bot_state (user_id, data) VALUES (?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
+            (user_id, json.dumps(st, ensure_ascii=False)),
+        )
+        db.commit()
+    except Exception as e:
+        # Запасной путь для старых версий SQLite без ON CONFLICT
+        print(f"  set_state: ON CONFLICT не сработал ({e}), пробую REPLACE")
+        try:
+            db.execute("REPLACE INTO bot_state (user_id, data) VALUES (?,?)",
+                       (user_id, json.dumps(st, ensure_ascii=False)))
+            db.commit()
+        except Exception as e2:
+            print(f"  set_state ОШИБКА: {e2}")
 
 def pop_state(user_id):
-    db.execute("DELETE FROM bot_state WHERE user_id=?", (user_id,))
-    db.commit()
+    try:
+        db.execute("DELETE FROM bot_state WHERE user_id=?", (user_id,))
+        db.commit()
+    except Exception as e:
+        print(f"  pop_state ОШИБКА: {e}")
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.4 — состояние диалогов в БД")
+print("  ВЕРСИЯ КОДА: 3.6 — состояние в БД + защита от пустых решений")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -153,7 +166,7 @@ def admin_keyboard():
 
 
 # ---------- Отправка ----------
-def send(user_id, text, keyboard=None, attachment=None):
+def send(user_id, text, keyboard=None, attachment=None, forward=None):
     params = {
         "user_id": user_id,
         "message": text,
@@ -163,15 +176,17 @@ def send(user_id, text, keyboard=None, attachment=None):
         params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
     if attachment:
         params["attachment"] = ",".join(attachment) if isinstance(attachment, (list, tuple)) else attachment
+    if forward:
+        params["forward_messages"] = ",".join(str(m) for m in forward) if isinstance(forward, (list, tuple)) else str(forward)
     vk.messages.send(**params)
 
 
-def notify_admins(text, keyboard=None, attachment=None):
+def notify_admins(text, keyboard=None, attachment=None, forward=None):
     for admin_id in ADMIN_IDS:
         try:
-            send(admin_id, text, keyboard, attachment)
-        except Exception:
-            pass
+            send(admin_id, text, keyboard, attachment, forward)
+        except Exception as e:
+            print(f"  Не удалось уведомить админа {admin_id}: {e}")
 
 
 def extract_photos(obj):
@@ -307,6 +322,17 @@ def finish_decision(admin_id, st, comment_text):
     """Применяет решение админа и уведомляет сотрудника."""
     req_id = st.get("req_id")
     decision = st.get("decision")
+
+    # Защита: если состояние потерялось — не пишем «None», а просим повторить
+    if not req_id or not decision:
+        print(f"  finish_decision: потеряно состояние у админа {admin_id}: {st}")
+        pop_state(admin_id)
+        send(admin_id,
+             "Не удалось применить решение — бот потерял контекст заявки.\n"
+             "Нажмите кнопку ✅ или ❌ напротив нужной заявки ещё раз и введите комментарий.",
+             admin_keyboard())
+        return
+
     db.execute("UPDATE requests SET status=?, admin_comment=? WHERE id=?",
                (decision, comment_text or None, req_id))
     db.commit()
@@ -315,14 +341,14 @@ def finish_decision(admin_id, st, comment_text):
     try:
         send(st.get("req_user"),
              f"Ваша заявка №{req_id} ({st.get('item')} x{st.get('qty')}) — {decision}.{tail}")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"  Не удалось уведомить сотрудника: {e}")
     pop_state(admin_id)
 
 
-def handle_message(user_id, text, payload, obj):
+def handle_message(user_id, text, payload, obj, msg_id):
     cmd = payload.get("cmd") if payload else None
-    print(f"Входящее: user={user_id} cmd={cmd} text={text[:60]!r}")
+    print(f"Входящее: user={user_id} cmd={cmd} text={text[:60]!r} msg_id={msg_id}")
 
     if cmd and cmd != "urgency":
         pop_state(user_id)
@@ -337,7 +363,7 @@ def handle_message(user_id, text, payload, obj):
         send(user_id, "Напишите ваш вопрос — передам администратору:")
         return
 
-    # --- Выбор срочности (тип заявки дублируется в payload на случай потери состояния) ---
+    # --- Выбор срочности ---
     if cmd == "urgency":
         st = get_state(user_id)
         t = payload.get("t")
@@ -465,7 +491,8 @@ def handle_message(user_id, text, payload, obj):
                      keyboard={"one_time": False, "buttons": [
                          [_btn("✍️ Ответить", {"cmd": "answerinfo", "id": req_id}, "primary")]
                      ]})
-            except Exception:
+            except Exception as e:
+                print(f"  Ошибка доставки запроса: {e}")
                 send(user_id, f"Не удалось доставить запрос vk.com/id{target}: пользователь не писал боту первым.")
             return
 
@@ -490,6 +517,7 @@ def handle_message(user_id, text, payload, obj):
             notify_admins(
                 f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n{st['text']}",
                 attachment=photo,
+                forward=[msg_id] if photo else None,
             )
             return
 
@@ -553,6 +581,7 @@ def handle_message(user_id, text, payload, obj):
         # --- Заявка на списание: фото ---
         if st["step"] == "photo":
             photos = extract_photos(obj)
+            print(f"  Фото в сообщении: {photos or 'нет'}")
             if not photos:
                 send(user_id, "Фото не увидел. Прикрепите фотографию к сообщению (скрепка 📎).\n"
                               "Или напишите «отмена», чтобы отказаться от заявки.")
@@ -564,8 +593,9 @@ def handle_message(user_id, text, payload, obj):
             notify_admins(
                 f"Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}): "
                 f"{human_type(st['type'])} | {st['item']} x{st['qty']} "
-                f"| причина: {st['reason'][:200]} | от vk.com/id{user_id}",
-                attachment=photos[0],
+                f"| причина: {st['reason'][:200]} | от vk.com/id{user_id}\n"
+                f"📷 Фото — во вложенном пересланном сообщении.",
+                forward=[msg_id],
             )
             return
         # Неизвестный шаг — напишем в лог, что состояние странное
@@ -587,11 +617,12 @@ for event in longpoll.listen():
     if user_id <= 0:
         continue
     text = (obj.get("text") or "").strip()
+    msg_id = obj.get("id", 0)
     try:
         payload = json.loads(obj.get("payload")) if obj.get("payload") else None
     except (ValueError, TypeError):
         payload = None
     try:
-        handle_message(user_id, text, payload, obj)
+        handle_message(user_id, text, payload, obj, msg_id)
     except Exception as e:
         print(f"Ошибка обработки сообщения от {user_id}: {e}")
