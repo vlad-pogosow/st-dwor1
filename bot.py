@@ -2,15 +2,19 @@
 """
 Бот ВК для склада: заявки на списание (с фото), расходники, вопросы,
 срочность заявок, запросы информации от админа с ответом и фото,
-комментарий администратора при согласовании/отклонении заявки.
-Версия: 3.6 (состояние в БД, фото через пересылку, защита от пустых решений)
+комментарий администратора, кнопки отмены,
+утренние и вечерние сообщения по графику, вечерняя оценка склада.
+Версия: 3.10 (вечернее сообщение заранее, за END_OFFSET_MIN до конца смены)
 """
 
 import os
 import re
 import sys
 import json
+import time
 import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 import vk_api
@@ -35,6 +39,9 @@ try:
 except Exception:
     DATA_DIR = "."
 DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "warehouse.db"))
+
+# За сколько минут до конца смены отправлять вечернее сообщение
+END_OFFSET_MIN = 30
 
 # ---------- База данных ----------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -66,8 +73,29 @@ _add_column("requests", "admin_comment", "TEXT")
 db.execute("CREATE TABLE IF NOT EXISTS bot_state (user_id INTEGER PRIMARY KEY, data TEXT)")
 db.commit()
 
+# Сотрудники, которые писали боту (для рассылок)
+db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)")
+db.commit()
+
+# Оценки склада
+db.execute("""CREATE TABLE IF NOT EXISTS ratings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    value INTEGER,
+    day TEXT,
+    ts TEXT
+)""")
+db.commit()
+
+# Журнал рассылок (чтобы не отправлять дважды)
+db.execute("CREATE TABLE IF NOT EXISTS sched_log (day TEXT, kind TEXT, PRIMARY KEY (day, kind))")
+db.commit()
+
+db_lock = threading.Lock()
+
 def get_state(user_id):
-    row = db.execute("SELECT data FROM bot_state WHERE user_id=?", (user_id,)).fetchone()
+    with db_lock:
+        row = db.execute("SELECT data FROM bot_state WHERE user_id=?", (user_id,)).fetchone()
     if row:
         try:
             return json.loads(row[0])
@@ -76,33 +104,81 @@ def get_state(user_id):
     return None
 
 def set_state(user_id, st):
-    try:
-        db.execute(
-            "INSERT INTO bot_state (user_id, data) VALUES (?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
-            (user_id, json.dumps(st, ensure_ascii=False)),
-        )
-        db.commit()
-    except Exception as e:
-        # Запасной путь для старых версий SQLite без ON CONFLICT
-        print(f"  set_state: ON CONFLICT не сработал ({e}), пробую REPLACE")
+    payload = json.dumps(st, ensure_ascii=False)
+    with db_lock:
         try:
-            db.execute("REPLACE INTO bot_state (user_id, data) VALUES (?,?)",
-                       (user_id, json.dumps(st, ensure_ascii=False)))
+            db.execute(
+                "INSERT INTO bot_state (user_id, data) VALUES (?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
+                (user_id, payload),
+            )
             db.commit()
-        except Exception as e2:
-            print(f"  set_state ОШИБКА: {e2}")
+        except Exception as e:
+            print(f"  set_state: ON CONFLICT не сработал ({e}), пробую REPLACE")
+            try:
+                db.execute("REPLACE INTO bot_state (user_id, data) VALUES (?,?)",
+                           (user_id, payload))
+                db.commit()
+            except Exception as e2:
+                print(f"  set_state ОШИБКА: {e2}")
 
 def pop_state(user_id):
-    try:
-        db.execute("DELETE FROM bot_state WHERE user_id=?", (user_id,))
-        db.commit()
-    except Exception as e:
-        print(f"  pop_state ОШИБКА: {e}")
+    with db_lock:
+        try:
+            db.execute("DELETE FROM bot_state WHERE user_id=?", (user_id,))
+            db.commit()
+        except Exception as e:
+            print(f"  pop_state ОШИБКА: {e}")
+
+def register_user(user_id):
+    with db_lock:
+        try:
+            db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+            db.commit()
+        except Exception:
+            pass
+
+def all_users():
+    with db_lock:
+        return [r[0] for r in db.execute("SELECT user_id FROM users").fetchall()]
+
+def was_sent(day, kind):
+    with db_lock:
+        return db.execute("SELECT 1 FROM sched_log WHERE day=? AND kind=?",
+                          (day, kind)).fetchone() is not None
+
+def mark_sent(day, kind):
+    with db_lock:
+        try:
+            db.execute("INSERT OR IGNORE INTO sched_log (day, kind) VALUES (?,?)", (day, kind))
+            db.commit()
+        except Exception:
+            pass
+
+# ---------- Время и график ----------
+try:
+    from zoneinfo import ZoneInfo
+    MSK = ZoneInfo("Europe/Moscow")
+except Exception:
+    MSK = timezone(timedelta(hours=3))  # запасной вариант: UTC+3
+
+# График: пн-пт 08:00-18:00, сб 09:00-15:00, вс — выходной
+SCHEDULE = {
+    0: (8, 0, 18, 0),  # пн
+    1: (8, 0, 18, 0),  # вт
+    2: (8, 0, 18, 0),  # ср
+    3: (8, 0, 18, 0),  # чт
+    4: (8, 0, 18, 0),  # пт
+    5: (9, 0, 15, 0),  # сб
+    # 6 — воскресенье, отсутствует = выходной
+}
+
+def msk_now():
+    return datetime.now(MSK)
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.6 — состояние в БД + защита от пустых решений")
+print("  ВЕРСИЯ КОДА: 3.10 — вечернее сообщение за 30 минут до конца смены")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -128,12 +204,22 @@ def _btn(label, payload, color="primary"):
 
 def main_menu():
     return {"one_time": False, "buttons": [
-        [_btn("Списание товара", {"cmd": "writeoff"}, "negative"),
-         _btn("Расходники", {"cmd": "supply"}, "positive")],
-        [_btn("Мои заявки", {"cmd": "my"}),
-         _btn("Задать вопрос", {"cmd": "question"}, "secondary")],
-        [_btn("⚙️ Админ-панель", {"cmd": "admin"}, "secondary")],
+        [_btn("📦 Списание товара", {"cmd": "writeoff"}, "negative"),
+         _btn("🧴 Расходники", {"cmd": "supply"}, "positive")],
+        [_btn("📋 Мои заявки", {"cmd": "my"}),
+         _btn("💬 Задать вопрос", {"cmd": "question"}, "secondary")],
+        [_btn("⚙️ Админ-панель", {"cmd": "admin"}, "secondary"),
+         _btn("❓ Помощь", {"cmd": "help"}, "primary")],
     ]}
+
+
+def cancel_kb(extra_row=None):
+    """Клавиатура шага: необязательный ряд действий + кнопка отмены."""
+    buttons = []
+    if extra_row:
+        buttons.append(extra_row)
+    buttons.append([_btn("↩️ Отмена", {"cmd": "cancel"}, "negative")])
+    return {"one_time": True, "buttons": buttons}
 
 
 def urgency_keyboard(req_type=None):
@@ -146,6 +232,13 @@ def urgency_keyboard(req_type=None):
         [_btn("⚪ Обычная", pl("обычная"), "secondary"),
          _btn("🔶 Срочная", pl("срочная"), "primary"),
          _btn("🔴 Очень срочно", pl("очень срочно"), "negative")],
+    ]}
+
+
+def rating_keyboard():
+    return {"one_time": True, "buttons": [
+        [_btn(f"{n}", {"cmd": "rate", "val": n}, "negative") for n in range(1, 6)],
+        [_btn(f"{n}", {"cmd": "rate", "val": n}, "positive") for n in range(6, 11)],
     ]}
 
 
@@ -181,6 +274,16 @@ def send(user_id, text, keyboard=None, attachment=None, forward=None):
     vk.messages.send(**params)
 
 
+def broadcast(text, keyboard=None):
+    """Рассылка всем, кто писал боту."""
+    for uid in all_users():
+        try:
+            send(uid, text, keyboard)
+        except Exception as e:
+            print(f"  Рассылка: не доставлено vk.com/id{uid}: {e}")
+        time.sleep(0.4)  # бережём лимиты ВК
+
+
 def notify_admins(text, keyboard=None, attachment=None, forward=None):
     for admin_id in ADMIN_IDS:
         try:
@@ -199,30 +302,84 @@ def extract_photos(obj):
     return photos
 
 
-# ---------- Логика ----------
+# ---------- Тексты ----------
+START_DAY_TEXT = (
+    "🌅 Доброе утро! Рабочий день начинается.\n\n"
+    "Пара минут на настройку:\n"
+    "• Загляните на склад — проверьте, в каком он состоянии;\n"
+    "• Завершите дела, оставшиеся со вчерашнего дня.\n\n"
+    "Хорошего и продуктивного дня! 💪"
+)
+
+END_DAY_TEXT = (
+    "🌇 До конца рабочего дня остаётся около получаса.\n\n"
+    "Небольшой ритуал перед уходом:\n"
+    "• Приведите рабочее место в должное состояние;\n"
+    "• Если за день появились какие-то проблемы — сообщите руководителю.\n\n"
+    "И оцените, пожалуйста, состояние склада сегодня — кнопки ниже 👇"
+)
+
 def is_admin(user_id):
     return user_id in ADMIN_IDS
 
-
-def save_request(user_id, req_type, item, qty, reason, photo=None,
-                 urgency="обычная", creator=None):
-    cur = db.execute(
-        "INSERT INTO requests (user_id, type, item, qty, reason, photo, urgency, creator) "
-        "VALUES (?,?,?,?,?,?,?,?)",
-        (user_id, req_type, item, qty, reason, photo, urgency, creator),
-    )
-    db.commit()
-    return cur.lastrowid
-
+def status_label(s):
+    return {"на согласовании": "🕒 на согласовании",
+            "согласована": "✅ согласована",
+            "отклонена": "❌ отклонена",
+            "отвечен": "✅ отвечен"}.get(s, s)
 
 def human_type(t):
     return {"writeoff": "Списание", "supply": "Расходники", "question": "Вопрос",
             "info_request": "Запрос информации"}.get(t, t)
 
-
 def urgency_label(u):
     return {"обычная": "⚪ обычная", "срочная": "🔶 срочная",
             "очень срочно": "🔴 ОЧЕНЬ СРОЧНО"}.get(u, u or "обычная")
+
+HELP_TEXT = (
+    "📖 Немного о том, как я работаю:\n\n"
+    "📦 Списание товара — оформите заявку на списание: срочность, товар, "
+    "количество, причина и обязательное фото. Заявка уйдёт администратору.\n\n"
+    "🧴 Расходники — заявка на недостающие материалы, фото не нужно.\n\n"
+    "💬 Задать вопрос — напишите вопрос, я передам его администратору, "
+    "а ответ пришлю вам сюда.\n\n"
+    "📋 Мои заявки — здесь видно статус каждой заявки и комментарии администратора.\n\n"
+    "🌅 В начале рабочего дня я напомню проверить склад, а за полчаса до конца — "
+    "оценить его состояние от 1 до 10.\n\n"
+    "↩️ На любом шаге есть кнопка «Отмена» — нажмите её, и я всё сброшу."
+)
+
+
+def save_request(user_id, req_type, item, qty, reason, photo=None,
+                 urgency="обычная", creator=None):
+    with db_lock:
+        cur = db.execute(
+            "INSERT INTO requests (user_id, type, item, qty, reason, photo, urgency, creator) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (user_id, req_type, item, qty, reason, photo, urgency, creator),
+        )
+        db.commit()
+        return cur.lastrowid
+
+
+def save_rating(user_id, value):
+    now = msk_now()
+    day = now.strftime("%Y-%m-%d")
+    with db_lock:
+        already = db.execute(
+            "SELECT 1 FROM ratings WHERE user_id=? AND day=?", (user_id, day)
+        ).fetchone()
+        if already:
+            return None
+        db.execute(
+            "INSERT INTO ratings (user_id, value, day, ts) VALUES (?,?,?,?)",
+            (user_id, value, day, now.isoformat()),
+        )
+        db.commit()
+        row = db.execute(
+            "SELECT AVG(value), COUNT(*) FROM ratings WHERE day=?", (day,)
+        ).fetchone()
+    return row  # (avg, count)
 
 
 def parse_user_id(text):
@@ -236,14 +393,21 @@ def show_pending(admin_id):
         "WHERE status='на согласовании' AND type!='info_request' ORDER BY id"
     ).fetchall()
     if not rows:
-        send(admin_id, "Новых заявок на согласование нет ✅", admin_keyboard())
+        send(admin_id, "🎉 Всё разобрано — заявок на согласование нет.", admin_keyboard())
         return
     lines = []
     for r in rows:
         mark = " 📷" if r[6] else ""
-        lines.append(f"№{r[0]}{mark} | {urgency_label(r[7])} | {human_type(r[1])} | "
-                     f"{r[2]} x{r[3]} | причина: {r[4]} | от vk.com/id{r[5]}")
-    send(admin_id, "Заявки на согласование:\n\n" + "\n\n".join(lines), admin_keyboard())
+        lines.append(
+            f"━━━━━━━━━━━━━━\n"
+            f"🗂 Заявка №{r[0]}{mark}\n"
+            f"{urgency_label(r[7])} · {human_type(r[1])}\n"
+            f"📦 {r[2]} × {r[3]}\n"
+            f"💬 Причина: {r[4]}\n"
+            f"👤 vk.com/id{r[5]}"
+        )
+    send(admin_id, "📥 Заявки, ждущие решения:\n\n" + "\n\n".join(lines) +
+         "\n\nРешение — кнопками ✅ / ❌ ниже.", admin_keyboard())
 
 
 def show_my_info_requests(admin_id):
@@ -253,58 +417,59 @@ def show_my_info_requests(admin_id):
         (admin_id,),
     ).fetchall()
     if not rows:
-        send(admin_id, "Вы ещё не отправляли запросов информации.", admin_keyboard())
+        send(admin_id, "Пока тихо: вы ещё не отправляли запросов информации.", admin_keyboard())
         return
-    lines = [f"№{r[0]} | vk.com/id{r[1]} | {r[3]} | запрос: {r[2][:100]}" for r in rows]
-    send(admin_id, "Ваши запросы информации:\n\n" + "\n\n".join(lines), admin_keyboard())
+    lines = [f"№{r[0]} · {status_label(r[3])} · vk.com/id{r[1]} · {r[2][:100]}" for r in rows]
+    send(admin_id, "📨 Ваши запросы информации:\n\n" + "\n".join(lines), admin_keyboard())
 
 
 def handle_admin_command(admin_id, payload):
     cmd = payload.get("cmd")
     if cmd == "admin":
         if not is_admin(admin_id):
-            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
-        send(admin_id, "Админ-панель:", admin_keyboard())
+        send(admin_id, "⚙️ Админ-панель. Что делаем?", admin_keyboard())
     elif cmd == "pending":
         if not is_admin(admin_id):
-            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         show_pending(admin_id)
     elif cmd == "inforeq":
         if not is_admin(admin_id):
-            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         set_state(admin_id, {"type": "inforeq", "step": "target"})
-        send(admin_id, "Кому отправить запрос? Введите ID пользователя:\n"
-                       "(vk.com/id210335345 или просто 210335345)\n"
-                       "(Отменить: «отмена»)")
+        send(admin_id, "✉️ Кому отправить запрос? Введите ID пользователя:\n"
+                       "(подойдёт и vk.com/id210335345, и просто 210335345)",
+             cancel_kb())
     elif cmd == "myinforeq":
         if not is_admin(admin_id):
-            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         show_my_info_requests(admin_id)
     elif cmd == "reply":
         if not is_admin(admin_id):
-            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         req_id = payload.get("id")
         row = db.execute("SELECT user_id FROM requests WHERE id=?", (req_id,)).fetchone()
         if not row:
-            send(admin_id, f"Вопрос №{req_id} не найден.", admin_keyboard())
+            send(admin_id, f"Хм, вопрос №{req_id} не нашёлся.", admin_keyboard())
             return
         set_state(admin_id, {"type": "answer", "step": "text", "req_id": req_id})
-        send(admin_id, f"Введите текст ответа на вопрос №{req_id}.\n(Отменить: «отмена»)")
+        send(admin_id, f"✏️ Пишите ответ на вопрос №{req_id} — отправлю его автору.",
+             cancel_kb())
     elif cmd in ("approve", "reject"):
         if not is_admin(admin_id):
-            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         req_id = payload.get("id")
         row = db.execute(
             "SELECT user_id, type, item, qty FROM requests WHERE id=?", (req_id,)
         ).fetchone()
         if not row:
-            send(admin_id, f"Заявка №{req_id} не найдена.", admin_keyboard())
+            send(admin_id, f"Заявка №{req_id} не нашлась — возможно, её уже обработали.", admin_keyboard())
             return
         set_state(admin_id, {
             "type": "decision", "step": "comment",
@@ -312,10 +477,14 @@ def handle_admin_command(admin_id, payload):
             "decision": "согласована" if cmd == "approve" else "отклонена",
             "req_user": row[0], "item": row[2], "qty": row[3],
         })
+        emoji = "✅" if cmd == "approve" else "❌"
         send(admin_id,
-             f"Заявка №{req_id} ({row[2]} x{row[3]}): {('согласовать' if cmd == 'approve' else 'отклонить')}.\n"
-             f"Введите комментарий для сотрудника (например: «товар списан, утилизируйте»)\n"
-             f"или напишите «без комментария».\n(Отменить решение: «отмена»)")
+             f"{emoji} Заявка №{req_id} ({row[2]} × {row[3]}): "
+             f"{'согласовываем' if cmd == 'approve' else 'отклоняем'}.\n\n"
+             f"💬 Напишите комментарий для сотрудника — например: "
+             f"«товар списан, утилизируйте».\n"
+             f"Или выберите вариант кнопкой ниже.",
+             cancel_kb([_btn("💬 Без комментария", {"cmd": "nocomment"}, "secondary")]))
 
 
 def finish_decision(admin_id, st, comment_text):
@@ -323,44 +492,110 @@ def finish_decision(admin_id, st, comment_text):
     req_id = st.get("req_id")
     decision = st.get("decision")
 
-    # Защита: если состояние потерялось — не пишем «None», а просим повторить
     if not req_id or not decision:
         print(f"  finish_decision: потеряно состояние у админа {admin_id}: {st}")
         pop_state(admin_id)
         send(admin_id,
-             "Не удалось применить решение — бот потерял контекст заявки.\n"
-             "Нажмите кнопку ✅ или ❌ напротив нужной заявки ещё раз и введите комментарий.",
+             "🙂 Похоже, я потерял контекст заявки — ничего не испортил, не волнуйтесь.\n"
+             "Нажмите ✅ или ❌ напротив нужной заявки ещё раз.",
              admin_keyboard())
         return
 
-    db.execute("UPDATE requests SET status=?, admin_comment=? WHERE id=?",
-               (decision, comment_text or None, req_id))
-    db.commit()
+    with db_lock:
+        db.execute("UPDATE requests SET status=?, admin_comment=? WHERE id=?",
+                   (decision, comment_text or None, req_id))
+        db.commit()
+    send(admin_id, f"Готово! Заявка №{req_id} — {status_label(decision)}.", admin_keyboard())
+    head = "✅ Хорошая новость" if decision == "согласована" else "❌ Решение по заявке"
     tail = f"\n\n💬 Комментарий администратора: {comment_text}" if comment_text else ""
-    send(admin_id, f"Заявка №{req_id}: {decision}.", admin_keyboard())
     try:
         send(st.get("req_user"),
-             f"Ваша заявка №{req_id} ({st.get('item')} x{st.get('qty')}) — {decision}.{tail}")
+             f"{head}! Заявка №{req_id} — {status_label(decision)}.\n"
+             f"📦 {st.get('item')} × {st.get('qty')}{tail}")
     except Exception as e:
         print(f"  Не удалось уведомить сотрудника: {e}")
     pop_state(admin_id)
 
 
+def handle_rate(user_id, value):
+    """Сохраняет вечернюю оценку склада и уведомляет админов."""
+    result = save_rating(user_id, value)
+    if result is None:
+        send(user_id, "Сегодня вы уже оценивали склад — спасибо! Одной оценки за день достаточно 🙂",
+             main_menu())
+        return
+    avg, count = result
+    send(user_id, f"Спасибо! Оценка {value}/10 принята 🙏\n"
+                  f"Хорошего вечера и до завтра!",
+         main_menu())
+    notify_admins(
+        f"📊 Оценка склада за {msk_now().strftime('%d.%m.%Y')}:\n"
+        f"👤 vk.com/id{user_id} — {value}/10\n\n"
+        f"Средняя за сегодня: {avg:.1f}/10 (оценок: {count})"
+    )
+
+
 def handle_message(user_id, text, payload, obj, msg_id):
     cmd = payload.get("cmd") if payload else None
     print(f"Входящее: user={user_id} cmd={cmd} text={text[:60]!r} msg_id={msg_id}")
+    register_user(user_id)
 
-    if cmd and cmd != "urgency":
+    # --- Оценка склада (работает в любой момент) ---
+    if cmd == "rate":
+        val = payload.get("val")
+        if isinstance(val, int) and 1 <= val <= 10:
+            handle_rate(user_id, val)
+        else:
+            send(user_id, "Выберите действие 👇", main_menu())
+        return
+
+    # --- Глобальные кнопки-действия (не сбрасывают, а управляют диалогом) ---
+    if cmd == "cancel":
         pop_state(user_id)
+        send(user_id, "Хорошо, отменил 🙂 Чистый лист!",
+             admin_keyboard() if is_admin(user_id) else main_menu())
+        return
+    if cmd == "nocomment":
+        st = get_state(user_id)
+        if st and st.get("type") == "decision":
+            finish_decision(user_id, st, None)
+        else:
+            send(user_id, "Здесь нет активного решения — нажмите ✅ или ❌ в «📥 Заявках на согласование».",
+                 admin_keyboard() if is_admin(user_id) else None)
+        return
+    if cmd == "nophoto":
+        st = get_state(user_id)
+        if st and st.get("type") == "infoanswer" and st.get("step") == "photo":
+            req_id = st["req_id"]
+            pop_state(user_id)
+            with db_lock:
+                db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
+                db.commit()
+            send(user_id, "Ответ отправлен, спасибо! 🙌")
+            notify_admins(
+                f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n\n{st['text']}"
+            )
+        else:
+            send(user_id, "Выберите действие 👇", main_menu())
+        return
+
+    # --- Кнопки, начинающие новый диалог (сбрасывают текущий) ---
+    if cmd and cmd not in ("urgency",):
+        pop_state(user_id)
+
+    if cmd == "help":
+        send(user_id, HELP_TEXT, main_menu())
+        return
 
     # --- Кнопки создания заявок ---
     if cmd in ("writeoff", "supply"):
         set_state(user_id, {"type": cmd, "step": "urgency"})
-        send(user_id, "Насколько срочно нужно решение?", urgency_keyboard(cmd))
+        send(user_id, "⏰ Насколько срочно нужно решение?", urgency_keyboard(cmd))
         return
     if cmd == "question":
         set_state(user_id, {"type": "question", "step": "text"})
-        send(user_id, "Напишите ваш вопрос — передам администратору:")
+        send(user_id, "💬 Пишите вопрос — передам администратору, а ответ пришлю вам сюда.",
+             cancel_kb())
         return
 
     # --- Выбор срочности ---
@@ -376,9 +611,12 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 req_id = save_request(user_id, "question", st.get("text", "")[:200], 0, "",
                                       urgency=st["urgency"])
                 pop_state(user_id)
-                send(user_id, f"Вопрос №{req_id} отправлен ({urgency_label(st['urgency'])}). Ответ придёт сюда.")
+                send(user_id, f"Отлично! Вопрос №{req_id} улетел администратору "
+                              f"({urgency_label(st['urgency'])}) 📨\n"
+                              f"Ответ придёт в этот диалог — ждите.")
                 notify_admins(
-                    f"❓ Вопрос №{req_id} ({urgency_label(st['urgency'])}) от vk.com/id{user_id}:\n{st.get('text', '')}",
+                    f"💬 Вопрос №{req_id} ({urgency_label(st['urgency'])}) "
+                    f"от vk.com/id{user_id}:\n\n{st.get('text', '')}",
                     keyboard={"one_time": False, "buttons": [
                         [_btn("✏️ Ответить", {"cmd": "reply", "id": req_id}, "primary")]
                     ]},
@@ -386,11 +624,12 @@ def handle_message(user_id, text, payload, obj, msg_id):
             else:
                 st["step"] = "item"
                 set_state(user_id, st)
-                what = "Какой товар списать?" if st["type"] == "writeoff" else "Какой расходный материал нужен?"
-                send(user_id, what + "\nВведите название:\n(Отменить: «отмена»)", main_menu())
+                what = ("📦 Что списываем? Напишите название товара:"
+                        if st["type"] == "writeoff"
+                        else "🧴 Какой расходник нужен? Напишите название:")
+                send(user_id, what, cancel_kb())
         else:
-            print(f"  Срочность без активного диалога: user={user_id}, state={st}, t={t}")
-            send(user_id, "Выберите действие:", main_menu())
+            send(user_id, "Выберите действие 👇", main_menu())
         return
 
     if cmd == "my":
@@ -407,16 +646,22 @@ def handle_message(user_id, text, payload, obj, msg_id):
         lines = []
         for r in rows:
             mark = " 📷" if r[5] else ""
-            line = f"№{r[0]}{mark} | {urgency_label(r[6])} | {human_type(r[1])} | {r[2]} x{r[3]} — {r[4]}"
+            line = (f"━━━━━━━━━━━━━━\n"
+                    f"🗂 №{r[0]}{mark} · {status_label(r[4])}\n"
+                    f"{urgency_label(r[6])} · {human_type(r[1])}\n"
+                    f"📦 {r[2]} × {r[3]}")
             if r[7]:
-                line += f"\n   💬 {r[7][:150]}"
+                line += f"\n💬 {r[7][:150]}"
             lines.append(line)
         for r in inforeq_rows:
-            lines.append(f"№{r[0]} | {urgency_label(r[3])} | Запрос информации | {r[2]}")
+            lines.append(f"━━━━━━━━━━━━━━\n"
+                         f"✉️ №{r[0]} · {status_label(r[2])}\n"
+                         f"{urgency_label(r[3])} · Запрос информации: {r[1]}")
         if not lines:
-            send(user_id, "У вас пока нет заявок и запросов.")
+            send(user_id, "Пока пусто: заявок и запросов у вас нет. "
+                          "Самое время что-нибудь оформить 🙂", main_menu())
         else:
-            send(user_id, "Ваши заявки:\n" + "\n".join(lines))
+            send(user_id, "📋 Ваши заявки:\n\n" + "\n".join(lines), main_menu())
         return
 
     # --- Кнопки админа ---
@@ -432,10 +677,10 @@ def handle_message(user_id, text, payload, obj, msg_id):
             (req_id, user_id),
         ).fetchone()
         if not row:
-            send(user_id, f"Запрос №{req_id} не найден или адресован не вам.")
+            send(user_id, f"Запрос №{req_id} не нашёлся или адресован не вам.")
             return
         set_state(user_id, {"type": "infoanswer", "step": "text", "req_id": req_id})
-        send(user_id, f"Введите текст ответа на запрос №{req_id}:\n(Отменить: «отмена»)")
+        send(user_id, f"✏️ Пишите ответ на запрос №{req_id}.", cancel_kb())
         return
 
     st = get_state(user_id)
@@ -448,16 +693,18 @@ def handle_message(user_id, text, payload, obj, msg_id):
             row = db.execute("SELECT user_id FROM requests WHERE id=?", (req_id,)).fetchone()
             if row:
                 try:
-                    send(row[0], f"Ответ на ваш вопрос №{req_id}:\n{answer_text}")
-                    send(user_id, f"Ответ на №{req_id} отправлен.")
+                    send(row[0], f"📬 Ответ на ваш вопрос №{req_id}:\n\n{answer_text}")
+                    send(user_id, f"Ответ на №{req_id} отправлен ✅")
                 except Exception:
-                    send(user_id, "Не удалось отправить ответ пользователю.")
+                    send(user_id, "Увы, ответ не ушёл — пользователь не писал боту первым.")
                 return
 
     if st:
+        # Текстовая «отмена» — запасной способ, теперь есть и кнопка
         if text.lower() == "отмена":
             pop_state(user_id)
-            send(user_id, "Отменено.", admin_keyboard() if is_admin(user_id) else main_menu())
+            send(user_id, "Хорошо, отменил 🙂 Чистый лист!",
+                 admin_keyboard() if is_admin(user_id) else main_menu())
             return
 
         # --- Решение по заявке: комментарий ---
@@ -470,12 +717,14 @@ def handle_message(user_id, text, payload, obj, msg_id):
         if st["type"] == "inforeq" and st["step"] == "target":
             target = parse_user_id(text)
             if not target or target < 1:
-                send(user_id, "Не понял ID. Введите число, например: 210335345")
+                send(user_id, "Не понял ID 🙂 Введите просто число, например: 210335345",
+                     cancel_kb())
                 return
             st["target"] = target
             st["step"] = "text"
             set_state(user_id, st)
-            send(user_id, f"Адресат: vk.com/id{target}. Теперь введите текст запроса:")
+            send(user_id, f"Адресат — vk.com/id{target}. Теперь напишите текст запроса:",
+                 cancel_kb())
             return
         if st["type"] == "inforeq" and st["step"] == "text":
             target = st["target"]
@@ -483,17 +732,18 @@ def handle_message(user_id, text, payload, obj, msg_id):
             req_id = save_request(target, "info_request",
                                   f"от vk.com/id{user_id}", 0, text[:500],
                                   urgency="срочная", creator=user_id)
-            send(user_id, f"Запрос информации №{req_id} отправлен vk.com/id{target}.", admin_keyboard())
+            send(user_id, f"Запрос №{req_id} отправлен vk.com/id{target} 📨", admin_keyboard())
             try:
                 send(target,
-                     f"✉️ Запрос информации №{req_id} от администратора (vk.com/id{user_id}):\n{text}\n\n"
-                     f"Ответьте, пожалуйста — можно прикрепить фото.",
+                     f"✉️ Запрос информации №{req_id} от администратора:\n\n{text}\n\n"
+                     f"Ответьте кнопкой ниже — можно приложить фото 📎",
                      keyboard={"one_time": False, "buttons": [
                          [_btn("✍️ Ответить", {"cmd": "answerinfo", "id": req_id}, "primary")]
                      ]})
             except Exception as e:
                 print(f"  Ошибка доставки запроса: {e}")
-                send(user_id, f"Не удалось доставить запрос vk.com/id{target}: пользователь не писал боту первым.")
+                send(user_id, f"Не получилось доставить запрос vk.com/id{target}: "
+                              f"пользователь ещё не писал боту первым.")
             return
 
         # --- Пользователь отвечает на запрос информации ---
@@ -501,21 +751,26 @@ def handle_message(user_id, text, payload, obj, msg_id):
             st["text"] = text[:500]
             st["step"] = "photo"
             set_state(user_id, st)
-            send(user_id, "Теперь можете прикрепить фото (скрепка 📎) или напишите «отправить» без фото.")
+            send(user_id, "Супер! Теперь можно приложить фото (скрепка 📎), "
+                          "а если оно не нужно — кнопка ниже.",
+                 cancel_kb([_btn("📨 Отправить без фото", {"cmd": "nophoto"}, "positive")]))
             return
         if st["type"] == "infoanswer" and st["step"] == "photo":
             photos = extract_photos(obj)
             photo = photos[0] if photos else None
-            if not photo and text.lower() != "отправить":
-                send(user_id, "Прикрепите фото к сообщению или напишите «отправить», чтобы ответить без фото.")
+            if not photo:
+                send(user_id, "Прикрепите фото к сообщению (скрепка 📎) "
+                              "или отправьте ответ без фото — кнопкой ниже.",
+                     cancel_kb([_btn("📨 Отправить без фото", {"cmd": "nophoto"}, "positive")]))
                 return
             req_id = st["req_id"]
             pop_state(user_id)
-            db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
-            db.commit()
-            send(user_id, f"Ответ на запрос №{req_id} отправлен. Спасибо!")
+            with db_lock:
+                db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
+                db.commit()
+            send(user_id, "Ответ отправлен, спасибо! 🙌")
             notify_admins(
-                f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n{st['text']}",
+                f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n\n{st['text']}",
                 attachment=photo,
                 forward=[msg_id] if photo else None,
             )
@@ -528,12 +783,12 @@ def handle_message(user_id, text, payload, obj, msg_id):
             row = db.execute("SELECT user_id FROM requests WHERE id=?", (req_id,)).fetchone()
             if row:
                 try:
-                    send(row[0], f"Ответ на ваш вопрос №{req_id}:\n{text}")
-                    send(user_id, f"Ответ на №{req_id} отправлен.", admin_keyboard())
+                    send(row[0], f"📬 Ответ на ваш вопрос №{req_id}:\n\n{text}")
+                    send(user_id, f"Ответ на №{req_id} отправлен ✅", admin_keyboard())
                 except Exception:
-                    send(user_id, "Не удалось отправить ответ пользователю.")
+                    send(user_id, "Увы, ответ не ушёл — пользователь не писал боту первым.")
             else:
-                send(user_id, f"Вопрос №{req_id} не найден.", admin_keyboard())
+                send(user_id, f"Хм, вопрос №{req_id} не нашёлся.", admin_keyboard())
             return
 
         # --- Вопрос сотрудника ---
@@ -541,41 +796,45 @@ def handle_message(user_id, text, payload, obj, msg_id):
             st["text"] = text
             st["step"] = "urgency"
             set_state(user_id, st)
-            send(user_id, "Насколько срочно нужен ответ?", urgency_keyboard())
+            send(user_id, "⏰ Насколько срочно нужен ответ?", urgency_keyboard())
             return
 
         # --- Заявка: название ---
         if st["step"] == "item":
             st.update(item=text[:200], step="qty")
             set_state(user_id, st)
-            send(user_id, "Сколько единиц? Введите число:")
+            send(user_id, f"Записал: «{text[:200]}» ✍️\nСколько единиц? Введите число:",
+                 cancel_kb())
             return
         # --- Заявка: количество ---
         if st["step"] == "qty":
             if not text.isdigit():
-                send(user_id, "Введите количество числом, например: 5")
+                send(user_id, "Мне нужно число 🙂 Например: 5", cancel_kb())
                 return
             st.update(qty=int(text), step="reason")
             set_state(user_id, st)
-            send(user_id, "Укажите причину и отдел (одним сообщением):")
+            send(user_id, "✍️ Напишите причину и отдел одним сообщением:", cancel_kb())
             return
         # --- Заявка: причина ---
         if st["step"] == "reason":
             if st["type"] == "writeoff":
                 st.update(reason=text[:500], step="photo")
                 set_state(user_id, st)
-                send(user_id, "Теперь прикрепите фото (товара, этикетки или накладной).\n"
-                              "Фото обязательно для списания — отправьте его следующим сообщением.\n"
-                              "(Отменить заявку: «отмена»)")
+                send(user_id, "📸 Остался последний шаг — фото!\n"
+                              "Прикрепите снимок товара, этикетки или накладной (скрепка 📎). "
+                              "Для списания это обязательно.",
+                     cancel_kb())
                 return
             pop_state(user_id)
             req_id = save_request(user_id, st["type"], st["item"], st["qty"],
                                   text[:500], urgency=st.get("urgency", "обычная"))
-            send(user_id, f"Заявка №{req_id} создана и отправлена на согласование ✅")
+            send(user_id, f"Готово! Заявка №{req_id} улетела на согласование ✅\n"
+                          f"Как только администратор решит — сразу сообщу вам.")
             notify_admins(
-                f"Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}): "
-                f"{human_type(st['type'])} | {st['item']} x{st['qty']} "
-                f"| причина: {text[:200]} | от vk.com/id{user_id}"
+                f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}):\n\n"
+                f"📦 {st['item']} × {st['qty']}\n"
+                f"💬 Причина: {text[:200]}\n"
+                f"👤 vk.com/id{user_id}"
             )
             return
         # --- Заявка на списание: фото ---
@@ -583,29 +842,59 @@ def handle_message(user_id, text, payload, obj, msg_id):
             photos = extract_photos(obj)
             print(f"  Фото в сообщении: {photos or 'нет'}")
             if not photos:
-                send(user_id, "Фото не увидел. Прикрепите фотографию к сообщению (скрепка 📎).\n"
-                              "Или напишите «отмена», чтобы отказаться от заявки.")
+                send(user_id, "Фото не увидел 🙂 Прикрепите снимок к сообщению (скрепка 📎). "
+                              "Для списания фото обязательно.",
+                     cancel_kb())
                 return
             pop_state(user_id)
             req_id = save_request(user_id, st["type"], st["item"], st["qty"],
                                   st["reason"], photos[0], st.get("urgency", "обычная"))
-            send(user_id, f"Заявка №{req_id} создана с фото ✅")
+            send(user_id, f"Готово! Заявка №{req_id} создана с фото ✅\n"
+                          f"О решении сообщу здесь же — ждите.")
             notify_admins(
-                f"Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}): "
-                f"{human_type(st['type'])} | {st['item']} x{st['qty']} "
-                f"| причина: {st['reason'][:200]} | от vk.com/id{user_id}\n"
+                f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}):\n\n"
+                f"📦 {st['item']} × {st['qty']}\n"
+                f"💬 Причина: {st['reason'][:200]}\n"
+                f"👤 vk.com/id{user_id}\n"
                 f"📷 Фото — во вложенном пересланном сообщении.",
                 forward=[msg_id],
             )
             return
-        # Неизвестный шаг — напишем в лог, что состояние странное
         print(f"  Странное состояние у {user_id}: {st}")
 
-    send(user_id, "Выберите действие:", main_menu())
+    send(user_id, "Привет! Я бот склада 📦 Помогу оформить заявку или задать вопрос. "
+                  "Выберите действие 👇", main_menu())
+
+
+# ---------- Планировщик рабочего дня ----------
+def scheduler_loop():
+    while True:
+        try:
+            now = msk_now()
+            day = now.strftime("%Y-%m-%d")
+            sched = SCHEDULE.get(now.weekday())
+            if sched:
+                start_h, start_m, end_h, end_m = sched
+                start_t = now.replace(hour=start_h, minute=start_m, second=0, microsecond=0)
+                end_t = now.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
+                end_notify_t = end_t - timedelta(minutes=END_OFFSET_MIN)
+                if now >= start_t and not was_sent(day, "start"):
+                    mark_sent(day, "start")
+                    print(f"  Рассылка: начало рабочего дня {day}")
+                    broadcast(START_DAY_TEXT)
+                if now >= end_notify_t and not was_sent(day, "end"):
+                    mark_sent(day, "end")
+                    print(f"  Рассылка: конец рабочего дня {day} "
+                          f"(за {END_OFFSET_MIN} мин до {end_h:02d}:{end_m:02d})")
+                    broadcast(END_DAY_TEXT, rating_keyboard())
+        except Exception as e:
+            print(f"  Ошибка планировщика: {e}")
+        time.sleep(30)
 
 
 # ---------- Главный цикл ----------
 print("Бот запущен. Ожидаю сообщения...")
+threading.Thread(target=scheduler_loop, daemon=True).start()
 
 for event in longpoll.listen():
     if event.type != VkBotEventType.MESSAGE_NEW:
