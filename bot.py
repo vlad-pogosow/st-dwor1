@@ -5,11 +5,11 @@
 комментарий администратора, кнопки отмены,
 утренние и вечерние сообщения по графику, вечерняя оценка склада,
 города (выбор при знакомстве, смена только админом), список пользователей,
-массовая рассылка с перезаливом фото от имени сообщества, проблемы с
-поступлением товара, обратная связь, блокировка сотрудников,
-карточки обращений в админ-панели, фото в карточках через пересылку,
-кнопки ответа на запросы в «Моих заявках».
-Версия: 3.16.6
+массовая рассылка с перезаливом фото от имени сообщества (с запасной
+пересылкой), проблемы с поступлением товара, обратная связь,
+блокировка сотрудников, карточки обращений в админ-панели,
+фото в карточках через пересылку, напоминания о неотвеченных запросах.
+Версия: 3.16.7
 """
 
 import os
@@ -234,7 +234,8 @@ def msk_now():
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.16.6 — рассылка с перезаливом фото от имени сообщества")
+print("  ВЕРСИЯ КОДА: 3.16.7 — рассылка с фото (перезалив + запасная пересылка),")
+print("                напоминания о неотвеченных запросах")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -452,30 +453,38 @@ def extract_attachments(obj):
 
 def reupload_photos(obj):
     """Скачивает фото из сообщения админа и перезаливает от имени сообщества.
-    Возвращает список вложений, которые можно прикладывать к рассылке."""
+    Возвращает список вложений для рассылки."""
     result = []
-    for att in obj.get("attachments") or []:
-        if att.get("type") != "photo":
-            continue
-        p = att.get("photo", {})
-        sizes = p.get("sizes") or []
-        url = None
-        if sizes:
-            best = max(sizes, key=lambda s: (s.get("width") or 0) * (s.get("height") or 0))
-            url = best.get("url")
-        if not url:
+    photos_found = [a for a in (obj.get("attachments") or [])
+                    if a.get("type") == "photo"]
+    print(f"  Рассылка: фото в сообщении админа: {len(photos_found)}")
+    for att in photos_found:
+        p = att.get("photo") or {}
+        sizes = [(s.get("width") or 0, s.get("height") or 0, s.get("url"))
+                 for s in (p.get("sizes") or []) if s.get("url")]
+        sizes.sort(reverse=True)
+        if not sizes:
+            print("  Перезалив: у фото нет ссылок для скачивания")
             continue
         tmp = f"broadcast_{p.get('owner_id')}_{p.get('id')}.jpg"
         try:
-            r = requests.get(url, timeout=10)
-            r.raise_for_status()
-            with open(tmp, "wb") as f:
-                f.write(r.content)
-            saved = upload.photo_messages(tmp)
-            if saved:
-                result.append(f"photo{saved[0]['owner_id']}_{saved[0]['id']}")
-        except Exception as e:
-            print(f"  Перезалив фото не удался: {e}")
+            saved_id = None
+            for w, h, url in sizes:
+                try:
+                    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                                     timeout=15)
+                    r.raise_for_status()
+                    with open(tmp, "wb") as f:
+                        f.write(r.content)
+                    saved = upload.photo_messages(tmp)
+                    if saved:
+                        saved_id = f"photo{saved[0]['owner_id']}_{saved[0]['id']}"
+                        print(f"  Рассылка: фото перезалито как {saved_id}")
+                    break
+                except Exception as e:
+                    print(f"  Перезалив не удался ({w}x{h}): {e}")
+            if saved_id:
+                result.append(saved_id)
         finally:
             try:
                 os.remove(tmp)
@@ -1023,6 +1032,25 @@ def ask_city(user_id):
     send(user_id, WELCOME_TEXT, city_keyboard())
 
 
+def send_menu(user_id, prefix="Выберите действие 👇"):
+    """Главное меню; для сотрудников — с кнопками неотвеченных запросов."""
+    kb = main_menu()
+    reminder = ""
+    if not is_admin(user_id):
+        open_reqs = db.execute(
+            "SELECT id FROM requests WHERE user_id=? AND type='info_request' "
+            "AND status!='отвечен' ORDER BY id DESC LIMIT 5", (user_id,)
+        ).fetchall()
+        if open_reqs:
+            reminder = ("\n\n✉️ У вас есть запросы информации без ответа — "
+                        "кнопки ниже откроют форму ответа.")
+            for (rid,) in open_reqs:
+                kb["buttons"].append(
+                    [_btn(f"✍️ Ответить №{rid}",
+                          {"cmd": "answerinfo", "id": rid}, "primary")])
+    send(user_id, prefix + reminder, kb)
+
+
 def handle_message(user_id, text, payload, obj, msg_id):
     cmd = payload.get("cmd") if payload else None
     print(f"Входящее: user={user_id} cmd={cmd} text={text[:60]!r} msg_id={msg_id}")
@@ -1077,8 +1105,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
         return
     if cmd == "menu":
         pop_state(user_id)
-        send(user_id, "Выберите действие 👇",
-             admin_keyboard() if is_admin(user_id) else main_menu())
+        send_menu(user_id)
         return
     if cmd == "nocomment":
         st = get_state(user_id)
@@ -1343,17 +1370,30 @@ def handle_message(user_id, text, payload, obj, msg_id):
             if st["step"] == "compose":
                 city = st["city"]
                 atts = reupload_photos(obj)
-                delivered, total = broadcast(
-                    f"📣 Рассылка от администратора:\n\n{text}",
-                    city=city,
-                    attachment=atts or None,
-                )
+                if atts:
+                    delivered, total = broadcast(
+                        f"📣 Рассылка от администратора:\n\n{text}",
+                        city=city,
+                        attachment=atts,
+                    )
+                    how = "Фото приложено к каждому сообщению."
+                elif extract_attachments(obj):
+                    delivered, total = broadcast(
+                        f"📣 Рассылка от администратора:\n\n{text}",
+                        city=city,
+                        forward=[msg_id],
+                    )
+                    how = "Перезалив не удался — фото ушло пересланным сообщением."
+                else:
+                    delivered, total = broadcast(
+                        f"📣 Рассылка от администратора:\n\n{text}",
+                        city=city,
+                    )
+                    how = "Обратите внимание: вложений в сообщении не было."
                 pop_state(user_id)
                 send(user_id,
                      f"Готово! Рассылка доставлена: {delivered} из {total} "
-                     f"({city if city != 'все' else 'все города'}) 📤"
-                     + ("" if atts else "\n\nОбратите внимание: фото в сообщении я не нашёл — "
-                                        "если планировали что-то прикрепить, оно не уехало."),
+                     f"({city if city != 'все' else 'все города'}) 📤\n{how}",
                      admin_keyboard())
                 return
 
@@ -1643,7 +1683,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
             return
         print(f"  Странное состояние у {user_id}: {st}")
 
-    send(user_id, "Выберите действие 👇", main_menu())
+    send_menu(user_id)
 
 
 # ---------- Планировщик рабочего дня ----------
