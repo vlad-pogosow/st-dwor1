@@ -3,7 +3,7 @@
 Бот ВК для склада: заявки на списание (с фото), расходники, вопросы,
 срочность заявок, запросы информации от админа с ответом и фото,
 комментарий администратора при согласовании/отклонении заявки.
-Версия: 3.3 (фикс: кнопки срочности не сбрасывают диалог)
+Версия: 3.4 (состояние диалогов в БД, тип заявки в кнопках срочности, лог)
 """
 
 import os
@@ -62,9 +62,34 @@ _add_column("requests", "urgency", "TEXT DEFAULT 'обычная'")
 _add_column("requests", "creator", "INTEGER")
 _add_column("requests", "admin_comment", "TEXT")
 
+# Состояние диалогов — в базе, чтобы переживать перезапуски контейнера
+db.execute("CREATE TABLE IF NOT EXISTS bot_state (user_id INTEGER PRIMARY KEY, data TEXT)")
+db.commit()
+
+def get_state(user_id):
+    row = db.execute("SELECT data FROM bot_state WHERE user_id=?", (user_id,)).fetchone()
+    if row:
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return None
+    return None
+
+def set_state(user_id, st):
+    db.execute(
+        "INSERT INTO bot_state (user_id, data) VALUES (?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
+        (user_id, json.dumps(st, ensure_ascii=False)),
+    )
+    db.commit()
+
+def pop_state(user_id):
+    db.execute("DELETE FROM bot_state WHERE user_id=?", (user_id,))
+    db.commit()
+
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.3 — фикс срочности на месте")
+print("  ВЕРСИЯ КОДА: 3.4 — состояние диалогов в БД")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -80,8 +105,6 @@ except Exception as e:
     print("Проверьте: 1) токен действителен; 2) VK_GROUP_ID — число без 'club';")
     print("3) Long Poll API включён в сообществе.")
     raise
-
-STATE = {}
 
 
 # ---------- Клавиатуры ----------
@@ -100,11 +123,16 @@ def main_menu():
     ]}
 
 
-def urgency_keyboard():
+def urgency_keyboard(req_type=None):
+    def pl(val):
+        p = {"cmd": "urgency", "val": val}
+        if req_type:
+            p["t"] = req_type
+        return p
     return {"one_time": True, "buttons": [
-        [_btn("⚪ Обычная", {"cmd": "urgency", "val": "обычная"}, "secondary"),
-         _btn("🔶 Срочная", {"cmd": "urgency", "val": "срочная"}, "primary"),
-         _btn("🔴 Очень срочно", {"cmd": "urgency", "val": "очень срочно"}, "negative")],
+        [_btn("⚪ Обычная", pl("обычная"), "secondary"),
+         _btn("🔶 Срочная", pl("срочная"), "primary"),
+         _btn("🔴 Очень срочно", pl("очень срочно"), "negative")],
     ]}
 
 
@@ -232,7 +260,7 @@ def handle_admin_command(admin_id, payload):
         if not is_admin(admin_id):
             send(admin_id, "Недоступно: вы не в списке администраторов.")
             return
-        STATE[admin_id] = {"type": "inforeq", "step": "target"}
+        set_state(admin_id, {"type": "inforeq", "step": "target"})
         send(admin_id, "Кому отправить запрос? Введите ID пользователя:\n"
                        "(vk.com/id210335345 или просто 210335345)\n"
                        "(Отменить: «отмена»)")
@@ -250,7 +278,7 @@ def handle_admin_command(admin_id, payload):
         if not row:
             send(admin_id, f"Вопрос №{req_id} не найден.", admin_keyboard())
             return
-        STATE[admin_id] = {"type": "answer", "step": "text", "req_id": req_id}
+        set_state(admin_id, {"type": "answer", "step": "text", "req_id": req_id})
         send(admin_id, f"Введите текст ответа на вопрос №{req_id}.\n(Отменить: «отмена»)")
     elif cmd in ("approve", "reject"):
         if not is_admin(admin_id):
@@ -263,21 +291,20 @@ def handle_admin_command(admin_id, payload):
         if not row:
             send(admin_id, f"Заявка №{req_id} не найдена.", admin_keyboard())
             return
-        STATE[admin_id] = {
+        set_state(admin_id, {
             "type": "decision", "step": "comment",
             "req_id": req_id,
             "decision": "согласована" if cmd == "approve" else "отклонена",
             "req_user": row[0], "item": row[2], "qty": row[3],
-        }
+        })
         send(admin_id,
              f"Заявка №{req_id} ({row[2]} x{row[3]}): {('согласовать' if cmd == 'approve' else 'отклонить')}.\n"
              f"Введите комментарий для сотрудника (например: «товар списан, утилизируйте»)\n"
              f"или напишите «без комментария».\n(Отменить решение: «отмена»)")
 
 
-def finish_decision(admin_id, comment_text):
+def finish_decision(admin_id, st, comment_text):
     """Применяет решение админа и уведомляет сотрудника."""
-    st = STATE.get(admin_id, {})
     req_id = st.get("req_id")
     decision = st.get("decision")
     db.execute("UPDATE requests SET status=?, admin_comment=? WHERE id=?",
@@ -286,49 +313,60 @@ def finish_decision(admin_id, comment_text):
     tail = f"\n\n💬 Комментарий администратора: {comment_text}" if comment_text else ""
     send(admin_id, f"Заявка №{req_id}: {decision}.", admin_keyboard())
     try:
-        send(st["req_user"],
-             f"Ваша заявка №{req_id} ({st['item']} x{st['qty']}) — {decision}.{tail}")
+        send(st.get("req_user"),
+             f"Ваша заявка №{req_id} ({st.get('item')} x{st.get('qty')}) — {decision}.{tail}")
     except Exception:
         pass
+    pop_state(admin_id)
 
 
 def handle_message(user_id, text, payload, obj):
     cmd = payload.get("cmd") if payload else None
+    print(f"Входящее: user={user_id} cmd={cmd} text={text[:60]!r}")
 
     if cmd and cmd != "urgency":
-        STATE.pop(user_id, None)
+        pop_state(user_id)
 
     # --- Кнопки создания заявок ---
     if cmd in ("writeoff", "supply"):
-        STATE[user_id] = {"type": cmd, "step": "urgency"}
-        send(user_id, "Насколько срочно нужно решение?", urgency_keyboard())
+        set_state(user_id, {"type": cmd, "step": "urgency"})
+        send(user_id, "Насколько срочно нужно решение?", urgency_keyboard(cmd))
         return
     if cmd == "question":
-        STATE[user_id] = {"type": "question", "step": "text"}
+        set_state(user_id, {"type": "question", "step": "text"})
         send(user_id, "Напишите ваш вопрос — передам администратору:")
         return
+
+    # --- Выбор срочности (тип заявки дублируется в payload на случай потери состояния) ---
     if cmd == "urgency":
-        st = STATE.get(user_id)
+        st = get_state(user_id)
+        t = payload.get("t")
+        if (not st or st.get("step") != "urgency") and t in ("writeoff", "supply"):
+            print(f"  Состояние потеряно, восстанавливаю по payload: t={t}")
+            st = {"type": t, "step": "urgency"}
         if st and st.get("step") == "urgency":
             st["urgency"] = payload.get("val", "обычная")
             if st["type"] == "question":
-                req_id = save_request(user_id, "question", st["text"][:200], 0, "",
+                req_id = save_request(user_id, "question", st.get("text", "")[:200], 0, "",
                                       urgency=st["urgency"])
-                STATE.pop(user_id)
+                pop_state(user_id)
                 send(user_id, f"Вопрос №{req_id} отправлен ({urgency_label(st['urgency'])}). Ответ придёт сюда.")
                 notify_admins(
-                    f"❓ Вопрос №{req_id} ({urgency_label(st['urgency'])}) от vk.com/id{user_id}:\n{st['text']}",
+                    f"❓ Вопрос №{req_id} ({urgency_label(st['urgency'])}) от vk.com/id{user_id}:\n{st.get('text', '')}",
                     keyboard={"one_time": False, "buttons": [
                         [_btn("✏️ Ответить", {"cmd": "reply", "id": req_id}, "primary")]
                     ]},
                 )
             else:
                 st["step"] = "item"
+                set_state(user_id, st)
                 what = "Какой товар списать?" if st["type"] == "writeoff" else "Какой расходный материал нужен?"
                 send(user_id, what + "\nВведите название:\n(Отменить: «отмена»)", main_menu())
         else:
+            print(f"  Срочность без активного диалога: user={user_id}, state={st}, t={t}")
             send(user_id, "Выберите действие:", main_menu())
         return
+
     if cmd == "my":
         rows = db.execute(
             "SELECT id, type, item, qty, status, photo, urgency, admin_comment FROM requests "
@@ -370,11 +408,11 @@ def handle_message(user_id, text, payload, obj):
         if not row:
             send(user_id, f"Запрос №{req_id} не найден или адресован не вам.")
             return
-        STATE[user_id] = {"type": "infoanswer", "step": "text", "req_id": req_id}
+        set_state(user_id, {"type": "infoanswer", "step": "text", "req_id": req_id})
         send(user_id, f"Введите текст ответа на запрос №{req_id}:\n(Отменить: «отмена»)")
         return
 
-    st = STATE.get(user_id)
+    st = get_state(user_id)
 
     # --- Ответ админа текстом (запасной способ для вопросов) ---
     if not st and text.lower().startswith("ответ ") and is_admin(user_id):
@@ -392,15 +430,14 @@ def handle_message(user_id, text, payload, obj):
 
     if st:
         if text.lower() == "отмена":
-            STATE.pop(user_id)
+            pop_state(user_id)
             send(user_id, "Отменено.", admin_keyboard() if is_admin(user_id) else main_menu())
             return
 
         # --- Решение по заявке: комментарий ---
         if st["type"] == "decision" and st["step"] == "comment":
             comment = None if text.lower() == "без комментария" else text[:500]
-            STATE.pop(user_id)
-            finish_decision(user_id, comment)
+            finish_decision(user_id, st, comment)
             return
 
         # --- Админ создаёт запрос информации ---
@@ -411,11 +448,12 @@ def handle_message(user_id, text, payload, obj):
                 return
             st["target"] = target
             st["step"] = "text"
+            set_state(user_id, st)
             send(user_id, f"Адресат: vk.com/id{target}. Теперь введите текст запроса:")
             return
         if st["type"] == "inforeq" and st["step"] == "text":
             target = st["target"]
-            STATE.pop(user_id)
+            pop_state(user_id)
             req_id = save_request(target, "info_request",
                                   f"от vk.com/id{user_id}", 0, text[:500],
                                   urgency="срочная", creator=user_id)
@@ -435,6 +473,7 @@ def handle_message(user_id, text, payload, obj):
         if st["type"] == "infoanswer" and st["step"] == "text":
             st["text"] = text[:500]
             st["step"] = "photo"
+            set_state(user_id, st)
             send(user_id, "Теперь можете прикрепить фото (скрепка 📎) или напишите «отправить» без фото.")
             return
         if st["type"] == "infoanswer" and st["step"] == "photo":
@@ -444,7 +483,7 @@ def handle_message(user_id, text, payload, obj):
                 send(user_id, "Прикрепите фото к сообщению или напишите «отправить», чтобы ответить без фото.")
                 return
             req_id = st["req_id"]
-            STATE.pop(user_id)
+            pop_state(user_id)
             db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
             db.commit()
             send(user_id, f"Ответ на запрос №{req_id} отправлен. Спасибо!")
@@ -457,7 +496,7 @@ def handle_message(user_id, text, payload, obj):
         # --- Ответ админа на вопрос (кнопкой) ---
         if st["type"] == "answer" and st["step"] == "text":
             req_id = st["req_id"]
-            STATE.pop(user_id)
+            pop_state(user_id)
             row = db.execute("SELECT user_id FROM requests WHERE id=?", (req_id,)).fetchone()
             if row:
                 try:
@@ -473,12 +512,14 @@ def handle_message(user_id, text, payload, obj):
         if st["type"] == "question" and st["step"] == "text":
             st["text"] = text
             st["step"] = "urgency"
+            set_state(user_id, st)
             send(user_id, "Насколько срочно нужен ответ?", urgency_keyboard())
             return
 
         # --- Заявка: название ---
         if st["step"] == "item":
             st.update(item=text[:200], step="qty")
+            set_state(user_id, st)
             send(user_id, "Сколько единиц? Введите число:")
             return
         # --- Заявка: количество ---
@@ -487,17 +528,19 @@ def handle_message(user_id, text, payload, obj):
                 send(user_id, "Введите количество числом, например: 5")
                 return
             st.update(qty=int(text), step="reason")
+            set_state(user_id, st)
             send(user_id, "Укажите причину и отдел (одним сообщением):")
             return
         # --- Заявка: причина ---
         if st["step"] == "reason":
             if st["type"] == "writeoff":
                 st.update(reason=text[:500], step="photo")
+                set_state(user_id, st)
                 send(user_id, "Теперь прикрепите фото (товара, этикетки или накладной).\n"
                               "Фото обязательно для списания — отправьте его следующим сообщением.\n"
                               "(Отменить заявку: «отмена»)")
                 return
-            STATE.pop(user_id)
+            pop_state(user_id)
             req_id = save_request(user_id, st["type"], st["item"], st["qty"],
                                   text[:500], urgency=st.get("urgency", "обычная"))
             send(user_id, f"Заявка №{req_id} создана и отправлена на согласование ✅")
@@ -514,7 +557,7 @@ def handle_message(user_id, text, payload, obj):
                 send(user_id, "Фото не увидел. Прикрепите фотографию к сообщению (скрепка 📎).\n"
                               "Или напишите «отмена», чтобы отказаться от заявки.")
                 return
-            STATE.pop(user_id)
+            pop_state(user_id)
             req_id = save_request(user_id, st["type"], st["item"], st["qty"],
                                   st["reason"], photos[0], st.get("urgency", "обычная"))
             send(user_id, f"Заявка №{req_id} создана с фото ✅")
@@ -525,6 +568,8 @@ def handle_message(user_id, text, payload, obj):
                 attachment=photos[0],
             )
             return
+        # Неизвестный шаг — напишем в лог, что состояние странное
+        print(f"  Странное состояние у {user_id}: {st}")
 
     send(user_id, "Выберите действие:", main_menu())
 
