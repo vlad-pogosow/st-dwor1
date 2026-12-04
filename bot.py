@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Бот ВК для склада: заявки на списание, заявки на расходники, вопросы.
-Запуск: python bot.py (переменные читаются из окружения или .env)
+Бот ВК для склада: заявки на списание (с фото), расходники, вопросы,
+срочность заявок, запросы информации от админа с ответом и фото.
 """
 
 import os
@@ -14,22 +14,19 @@ from dotenv import load_dotenv
 import vk_api
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 
-# Логи сразу пишутся в вывод контейнера (иначе print копится в буфере)
 try:
     sys.stdout.reconfigure(line_buffering=True)
     sys.stderr.reconfigure(line_buffering=True)
 except Exception:
     pass
 
-# ---------- Конфигурация из окружения ----------
+# ---------- Конфигурация ----------
 load_dotenv()
 
-# Токен: сначала своя переменная, потом стандартная от хостинга
 VK_TOKEN = os.getenv("VK_TOKEN") or os.getenv("BOT_TOKEN", "")
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0") or 0)
 ADMIN_IDS = [int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_IDS", ""))]
 
-# База данных: хостинг сохраняет только папку /app/data
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 try:
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -43,7 +40,7 @@ db.execute("""
     CREATE TABLE IF NOT EXISTS requests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER,
-        type TEXT,          -- writeoff | supply | question
+        type TEXT,
         item TEXT,
         qty INTEGER,
         reason TEXT,
@@ -51,6 +48,19 @@ db.execute("""
     )
 """)
 db.commit()
+
+cols = [r[1] for r in db.execute("PRAGMA table_info(requests)").fetchall()]
+if "photo" not in cols:
+    db.execute("ALTER TABLE requests ADD COLUMN photo TEXT")
+    db.commit()
+cols = [r[1] for r in db.execute("PRAGMA table_info(requests)").fetchall()]
+if "urgency" not in cols:
+    db.execute("ALTER TABLE requests ADD COLUMN urgency TEXT DEFAULT 'обычная'")
+    db.commit()
+cols = [r[1] for r in db.execute("PRAGMA table_info(requests)").fetchall()]
+if "creator" not in cols:
+    db.execute("ALTER TABLE requests ADD COLUMN creator INTEGER")
+    db.commit()
 
 # ---------- VK ----------
 print("Стартовая проверка:")
@@ -66,12 +76,11 @@ try:
     longpoll = VkBotLongPoll(vk_session, GROUP_ID)
 except Exception as e:
     print("ОШИБКА подключения к ВК:", e)
-    print("Проверьте: 1) VK_TOKEN действителен и имеет права 'Управление сообществом' + 'Сообщения сообщества';")
-    print("2) VK_GROUP_ID — число без 'club' и минуса;")
-    print("3) Long Poll API включён в сообществе (Управление -> Работа с API).")
+    print("Проверьте: 1) токен действителен; 2) VK_GROUP_ID — число без 'club';")
+    print("3) Long Poll API включён в сообществе.")
     raise
 
-STATE = {}  # user_id -> {"type": ..., "step": ..., "item": ..., "qty": ...}
+STATE = {}
 
 
 # ---------- Клавиатуры ----------
@@ -90,10 +99,21 @@ def main_menu():
     ]}
 
 
+def urgency_keyboard():
+    return {"one_time": True, "buttons": [
+        [_btn("⚪ Обычная", {"cmd": "urgency", "val": "обычная"}, "secondary"),
+         _btn("🔶 Срочная", {"cmd": "urgency", "val": "срочная"}, "primary"),
+         _btn("🔴 Очень срочно", {"cmd": "urgency", "val": "очень срочно"}, "negative")],
+    ]}
+
+
 def admin_keyboard():
-    buttons = [[_btn("📥 Заявки на согласование", {"cmd": "pending"}, "primary")]]
+    buttons = [[_btn("📥 Заявки на согласование", {"cmd": "pending"}, "primary")],
+               [_btn("✉️ Запрос информации", {"cmd": "inforeq"}, "secondary"),
+                _btn("📨 Мои запросы", {"cmd": "myinforeq"}, "secondary")]]
     pending = db.execute(
-        "SELECT id FROM requests WHERE status='на согласовании' ORDER BY id LIMIT 5"
+        "SELECT id FROM requests WHERE status='на согласовании' AND type!='info_request' "
+        "ORDER BY id LIMIT 5"
     ).fetchall()
     for (req_id,) in pending:
         buttons.append([
@@ -104,7 +124,7 @@ def admin_keyboard():
 
 
 # ---------- Отправка ----------
-def send(user_id, text, keyboard=None):
+def send(user_id, text, keyboard=None, attachment=None):
     params = {
         "user_id": user_id,
         "message": text,
@@ -112,15 +132,27 @@ def send(user_id, text, keyboard=None):
     }
     if keyboard is not None:
         params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
+    if attachment:
+        params["attachment"] = ",".join(attachment) if isinstance(attachment, (list, tuple)) else attachment
     vk.messages.send(**params)
 
 
-def notify_admins(text):
+def notify_admins(text, keyboard=None, attachment=None):
     for admin_id in ADMIN_IDS:
         try:
-            send(admin_id, text)
+            send(admin_id, text, keyboard, attachment)
         except Exception:
-            pass  # админ не написал боту первым — ВК не даёт писать первыми
+            pass
+
+
+def extract_photos(obj):
+    photos = []
+    for att in obj.get("attachments") or []:
+        if att.get("type") == "photo":
+            p = att.get("photo", {})
+            if p.get("owner_id") and p.get("id"):
+                photos.append(f"photo{p['owner_id']}_{p['id']}")
+    return photos
 
 
 # ---------- Логика ----------
@@ -128,31 +160,59 @@ def is_admin(user_id):
     return user_id in ADMIN_IDS
 
 
-def save_request(user_id, req_type, item, qty, reason):
+def save_request(user_id, req_type, item, qty, reason, photo=None,
+                 urgency="обычная", creator=None):
     cur = db.execute(
-        "INSERT INTO requests (user_id, type, item, qty, reason) VALUES (?,?,?,?,?)",
-        (user_id, req_type, item, qty, reason),
+        "INSERT INTO requests (user_id, type, item, qty, reason, photo, urgency, creator) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (user_id, req_type, item, qty, reason, photo, urgency, creator),
     )
     db.commit()
     return cur.lastrowid
 
 
 def human_type(t):
-    return {"writeoff": "Списание", "supply": "Расходники", "question": "Вопрос"}.get(t, t)
+    return {"writeoff": "Списание", "supply": "Расходники", "question": "Вопрос",
+            "info_request": "Запрос информации"}.get(t, t)
+
+
+def urgency_label(u):
+    return {"обычная": "⚪ обычная", "срочная": "🔶 срочная",
+            "очень срочно": "🔴 ОЧЕНЬ СРОЧНО"}.get(u, u or "обычная")
+
+
+def parse_user_id(text):
+    digits = re.sub(r"\D", "", text or "")
+    return int(digits) if digits else 0
 
 
 def show_pending(admin_id):
     rows = db.execute(
-        "SELECT id, type, item, qty, reason, user_id FROM requests "
-        "WHERE status='на согласовании' ORDER BY id"
+        "SELECT id, type, item, qty, reason, user_id, photo, urgency FROM requests "
+        "WHERE status='на согласовании' AND type!='info_request' ORDER BY id"
     ).fetchall()
     if not rows:
         send(admin_id, "Новых заявок на согласование нет ✅", admin_keyboard())
         return
     lines = []
     for r in rows:
-        lines.append(f"№{r[0]} | {human_type(r[1])} | {r[2]} x{r[3]} | причина: {r[4]} | от vk.com/id{r[5]}")
+        mark = " 📷" if r[6] else ""
+        lines.append(f"№{r[0]}{mark} | {urgency_label(r[7])} | {human_type(r[1])} | "
+                     f"{r[2]} x{r[3]} | причина: {r[4]} | от vk.com/id{r[5]}")
     send(admin_id, "Заявки на согласование:\n\n" + "\n\n".join(lines), admin_keyboard())
+
+
+def show_my_info_requests(admin_id):
+    rows = db.execute(
+        "SELECT id, user_id, reason, status FROM requests "
+        "WHERE type='info_request' AND creator=? ORDER BY id DESC LIMIT 10",
+        (admin_id,),
+    ).fetchall()
+    if not rows:
+        send(admin_id, "Вы ещё не отправляли запросов информации.", admin_keyboard())
+        return
+    lines = [f"№{r[0]} | vk.com/id{r[1]} | {r[3]} | запрос: {r[2][:100]}" for r in rows]
+    send(admin_id, "Ваши запросы информации:\n\n" + "\n\n".join(lines), admin_keyboard())
 
 
 def handle_admin_command(admin_id, payload):
@@ -167,6 +227,30 @@ def handle_admin_command(admin_id, payload):
             send(admin_id, "Недоступно: вы не в списке администраторов.")
             return
         show_pending(admin_id)
+    elif cmd == "inforeq":
+        if not is_admin(admin_id):
+            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            return
+        STATE[admin_id] = {"type": "inforeq", "step": "target"}
+        send(admin_id, "Кому отправить запрос? Введите ID пользователя:\n"
+                       "(vk.com/id210335345 или просто 210335345)\n"
+                       "(Отменить: «отмена»)")
+    elif cmd == "myinforeq":
+        if not is_admin(admin_id):
+            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            return
+        show_my_info_requests(admin_id)
+    elif cmd == "reply":
+        if not is_admin(admin_id):
+            send(admin_id, "Недоступно: вы не в списке администраторов.")
+            return
+        req_id = payload.get("id")
+        row = db.execute("SELECT user_id FROM requests WHERE id=?", (req_id,)).fetchone()
+        if not row:
+            send(admin_id, f"Вопрос №{req_id} не найден.", admin_keyboard())
+            return
+        STATE[admin_id] = {"type": "answer", "step": "text", "req_id": req_id}
+        send(admin_id, f"Введите текст ответа на вопрос №{req_id}.\n(Отменить: «отмена»)")
     elif cmd in ("approve", "reject"):
         if not is_admin(admin_id):
             send(admin_id, "Недоступно: вы не в списке администраторов.")
@@ -188,71 +272,89 @@ def handle_admin_command(admin_id, payload):
             pass
 
 
-def handle_message(user_id, text, payload):
+def handle_message(user_id, text, payload, obj):
     cmd = payload.get("cmd") if payload else None
 
-    # --- Команды-кнопки ---
+    if cmd:
+        STATE.pop(user_id, None)
+
+    # --- Кнопки создания заявок ---
     if cmd in ("writeoff", "supply"):
-        STATE[user_id] = {"type": cmd, "step": "item"}
-        what = "Какой товар списать?" if cmd == "writeoff" else "Какой расходный материал нужен?"
-        send(user_id, what + "\nВведите название:")
+        STATE[user_id] = {"type": cmd, "step": "urgency"}
+        send(user_id, "Насколько срочно нужно решение?", urgency_keyboard())
         return
     if cmd == "question":
         STATE[user_id] = {"type": "question", "step": "text"}
         send(user_id, "Напишите ваш вопрос — передам администратору:")
         return
+    if cmd == "urgency":
+        st = STATE.get(user_id)
+        if st and st.get("step") == "urgency":
+            st["urgency"] = payload.get("val", "обычная")
+            if st["type"] == "question":
+                req_id = save_request(user_id, "question", st["text"][:200], 0, "",
+                                      urgency=st["urgency"])
+                STATE.pop(user_id)
+                send(user_id, f"Вопрос №{req_id} отправлен ({urgency_label(st['urgency'])}). Ответ придёт сюда.")
+                notify_admins(
+                    f"❓ Вопрос №{req_id} ({urgency_label(st['urgency'])}) от vk.com/id{user_id}:\n{st['text']}",
+                    keyboard={"one_time": False, "buttons": [
+                        [_btn("✏️ Ответить", {"cmd": "reply", "id": req_id}, "primary")]
+                    ]},
+                )
+            else:
+                st["step"] = "item"
+                what = "Какой товар списать?" if st["type"] == "writeoff" else "Какой расходный материал нужен?"
+                send(user_id, what + "\nВведите название:\n(Отменить: «отмена»)", main_menu())
+        else:
+            send(user_id, "Выберите действие:", main_menu())
+        return
     if cmd == "my":
         rows = db.execute(
-            "SELECT id, type, item, qty, status FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 20",
+            "SELECT id, type, item, qty, status, photo, urgency FROM requests "
+            "WHERE user_id=? AND type!='info_request' ORDER BY id DESC LIMIT 20",
             (user_id,),
         ).fetchall()
-        if not rows:
-            send(user_id, "У вас пока нет заявок.")
+        inforeq_rows = db.execute(
+            "SELECT id, reason, status, urgency FROM requests "
+            "WHERE user_id=? AND type='info_request' ORDER BY id DESC LIMIT 10",
+            (user_id,),
+        ).fetchall()
+        lines = []
+        for r in rows:
+            mark = " 📷" if r[5] else ""
+            lines.append(f"№{r[0]}{mark} | {urgency_label(r[6])} | {human_type(r[1])} | {r[2]} x{r[3]} — {r[4]}")
+        for r in inforeq_rows:
+            lines.append(f"№{r[0]} | {urgency_label(r[3])} | Запрос информации | {r[2]}")
+        if not lines:
+            send(user_id, "У вас пока нет заявок и запросов.")
         else:
-            answer = "\n".join(
-                f"№{r[0]} | {human_type(r[1])} | {r[2]} x{r[3]} — {r[4]}" for r in rows
-            )
-            send(user_id, "Ваши заявки:\n" + answer)
+            send(user_id, "Ваши заявки:\n" + "\n".join(lines))
         return
-    if cmd in ("admin", "pending", "approve", "reject"):
+
+    # --- Кнопки админа ---
+    if cmd in ("admin", "pending", "approve", "reject", "reply", "inforeq", "myinforeq"):
         handle_admin_command(user_id, payload)
         return
 
-    # --- Диалог создания заявки (по состоянию) ---
-    st = STATE.get(user_id)
-    if st:
-        if st["step"] == "text" and st["type"] == "question":
-            STATE.pop(user_id)
-            req_id = save_request(user_id, "question", text[:200], 0, "")
-            notify_admins(
-                f"❓ Вопрос №{req_id} от vk.com/id{user_id}:\n{text}\n\n"
-                f"Чтобы ответить, введите: ответ {req_id} <текст>"
-            )
-            send(user_id, f"Вопрос №{req_id} отправлен. Ответ придёт сюда.")
+    # --- Кнопка ответа на запрос информации ---
+    if cmd == "answerinfo":
+        req_id = payload.get("id")
+        row = db.execute(
+            "SELECT id FROM requests WHERE id=? AND type='info_request' AND user_id=?",
+            (req_id, user_id),
+        ).fetchone()
+        if not row:
+            send(user_id, f"Запрос №{req_id} не найден или адресован не вам.")
             return
-        if st["step"] == "item":
-            st.update(item=text[:200], step="qty")
-            send(user_id, "Сколько единиц? Введите число:")
-            return
-        if st["step"] == "qty":
-            if not text.isdigit():
-                send(user_id, "Введите количество числом, например: 5")
-                return
-            st.update(qty=int(text), step="reason")
-            send(user_id, "Укажите причину и отдел (одним сообщением):")
-            return
-        if st["step"] == "reason":
-            STATE.pop(user_id)
-            req_id = save_request(user_id, st["type"], st["item"], st["qty"], text[:500])
-            send(user_id, f"Заявка №{req_id} создана и отправлена на согласование ✅")
-            notify_admins(
-                f"Новая заявка №{req_id}: {human_type(st['type'])} | {st['item']} x{st['qty']} "
-                f"| причина: {text[:200]} | от vk.com/id{user_id}"
-            )
-            return
+        STATE[user_id] = {"type": "infoanswer", "step": "text", "req_id": req_id}
+        send(user_id, f"Введите текст ответа на запрос №{req_id}:\n(Отменить: «отмена»)")
+        return
 
-    # --- Ответ администратора на вопрос ---
-    if text.lower().startswith("ответ ") and is_admin(user_id):
+    st = STATE.get(user_id)
+
+    # --- Ответ админа текстом (запасной способ для вопросов) ---
+    if not st and text.lower().startswith("ответ ") and is_admin(user_id):
         parts = text.split(maxsplit=2)
         if len(parts) == 3 and parts[1].isdigit():
             req_id, answer_text = int(parts[1]), parts[2]
@@ -265,6 +367,135 @@ def handle_message(user_id, text, payload):
                     send(user_id, "Не удалось отправить ответ пользователю.")
                 return
 
+    if st:
+        if text.lower() == "отмена":
+            STATE.pop(user_id)
+            send(user_id, "Отменено.", main_menu() if not is_admin(user_id) else admin_keyboard())
+            return
+
+        # --- Админ создаёт запрос информации ---
+        if st["type"] == "inforeq" and st["step"] == "target":
+            target = parse_user_id(text)
+            if not target or target < 1:
+                send(user_id, "Не понял ID. Введите число, например: 210335345")
+                return
+            st["target"] = target
+            st["step"] = "text"
+            send(user_id, f"Адресат: vk.com/id{target}. Теперь введите текст запроса:")
+            return
+        if st["type"] == "inforeq" and st["step"] == "text":
+            target = st["target"]
+            STATE.pop(user_id)
+            req_id = save_request(target, "info_request",
+                                  f"от vk.com/id{user_id}", 0, text[:500],
+                                  urgency="срочная", creator=user_id)
+            send(user_id, f"Запрос информации №{req_id} отправлен vk.com/id{target}.", admin_keyboard())
+            try:
+                send(target,
+                     f"✉️ Запрос информации №{req_id} от администратора (vk.com/id{user_id}):\n{text}\n\n"
+                     f"Ответьте, пожалуйста — можно прикрепить фото.",
+                     keyboard={"one_time": False, "buttons": [
+                         [_btn("✍️ Ответить", {"cmd": "answerinfo", "id": req_id}, "primary")]
+                     ]})
+            except Exception:
+                send(user_id, f"Не удалось доставить запрос vk.com/id{target}: пользователь не писал боту первым.")
+            return
+
+        # --- Пользователь отвечает на запрос информации ---
+        if st["type"] == "infoanswer" and st["step"] == "text":
+            st["text"] = text[:500]
+            st["step"] = "photo"
+            send(user_id, "Теперь можете прикрепить фото (скрепка 📎) или напишите «отправить» без фото.")
+            return
+        if st["type"] == "infoanswer" and st["step"] == "photo":
+            photos = extract_photos(obj)
+            photo = photos[0] if photos else None
+            if not photo and text.lower() != "отправить":
+                send(user_id, "Прикрепите фото к сообщению или напишите «отправить», чтобы ответить без фото.")
+                return
+            req_id = st["req_id"]
+            STATE.pop(user_id)
+            db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
+            db.commit()
+            send(user_id, f"Ответ на запрос №{req_id} отправлен. Спасибо!")
+            notify_admins(
+                f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n{st['text']}",
+                attachment=photo,
+            )
+            return
+
+        # --- Ответ админа на вопрос (кнопкой) ---
+        if st["type"] == "answer" and st["step"] == "text":
+            req_id = st["req_id"]
+            STATE.pop(user_id)
+            row = db.execute("SELECT user_id FROM requests WHERE id=?", (req_id,)).fetchone()
+            if row:
+                try:
+                    send(row[0], f"Ответ на ваш вопрос №{req_id}:\n{text}")
+                    send(user_id, f"Ответ на №{req_id} отправлен.", admin_keyboard())
+                except Exception:
+                    send(user_id, "Не удалось отправить ответ пользователю.")
+            else:
+                send(user_id, f"Вопрос №{req_id} не найден.", admin_keyboard())
+            return
+
+        # --- Вопрос сотрудника ---
+        if st["type"] == "question" and st["step"] == "text":
+            st["text"] = text
+            st["step"] = "urgency"
+            send(user_id, "Насколько срочно нужен ответ?", urgency_keyboard())
+            return
+
+        # --- Заявка: название ---
+        if st["step"] == "item":
+            st.update(item=text[:200], step="qty")
+            send(user_id, "Сколько единиц? Введите число:")
+            return
+        # --- Заявка: количество ---
+        if st["step"] == "qty":
+            if not text.isdigit():
+                send(user_id, "Введите количество числом, например: 5")
+                return
+            st.update(qty=int(text), step="reason")
+            send(user_id, "Укажите причину и отдел (одним сообщением):")
+            return
+        # --- Заявка: причина ---
+        if st["step"] == "reason":
+            if st["type"] == "writeoff":
+                st.update(reason=text[:500], step="photo")
+                send(user_id, "Теперь прикрепите фото (товара, этикетки или накладной).\n"
+                              "Фото обязательно для списания — отправьте его следующим сообщением.\n"
+                              "(Отменить заявку: «отмена»)")
+                return
+            STATE.pop(user_id)
+            req_id = save_request(user_id, st["type"], st["item"], st["qty"],
+                                  text[:500], urgency=st.get("urgency", "обычная"))
+            send(user_id, f"Заявка №{req_id} создана и отправлена на согласование ✅")
+            notify_admins(
+                f"Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}): "
+                f"{human_type(st['type'])} | {st['item']} x{st['qty']} "
+                f"| причина: {text[:200]} | от vk.com/id{user_id}"
+            )
+            return
+        # --- Заявка на списание: фото ---
+        if st["step"] == "photo":
+            photos = extract_photos(obj)
+            if not photos:
+                send(user_id, "Фото не увидел. Прикрепите фотографию к сообщению (скрепка 📎).\n"
+                              "Или напишите «отмена», чтобы отказаться от заявки.")
+                return
+            STATE.pop(user_id)
+            req_id = save_request(user_id, st["type"], st["item"], st["qty"],
+                                  st["reason"], photos[0], st.get("urgency", "обычная"))
+            send(user_id, f"Заявка №{req_id} создана с фото ✅")
+            notify_admins(
+                f"Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}): "
+                f"{human_type(st['type'])} | {st['item']} x{st['qty']} "
+                f"| причина: {st['reason'][:200]} | от vk.com/id{user_id}",
+                attachment=photos[0],
+            )
+            return
+
     send(user_id, "Выберите действие:", main_menu())
 
 
@@ -275,10 +506,10 @@ for event in longpoll.listen():
     if event.type != VkBotEventType.MESSAGE_NEW:
         continue
     obj = event.obj
-    if isinstance(obj, dict) and "message" in obj:  # некоторые версии API
+    if isinstance(obj, dict) and "message" in obj:
         obj = obj["message"]
     user_id = obj.get("from_id", 0)
-    if user_id <= 0:  # игнорируем сообщения сообществ
+    if user_id <= 0:
         continue
     text = (obj.get("text") or "").strip()
     try:
@@ -286,6 +517,6 @@ for event in longpoll.listen():
     except (ValueError, TypeError):
         payload = None
     try:
-        handle_message(user_id, text, payload)
+        handle_message(user_id, text, payload, obj)
     except Exception as e:
         print(f"Ошибка обработки сообщения от {user_id}: {e}")
