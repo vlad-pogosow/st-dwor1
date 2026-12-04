@@ -6,8 +6,8 @@
 утренние и вечерние сообщения по графику, вечерняя оценка склада,
 города (выбор при знакомстве, смена только админом), список пользователей,
 массовая рассылка с файлами, проблемы с поступлением товара, обратная связь,
-блокировка сотрудников.
-Версия: 3.15
+блокировка сотрудников, карточки обращений в админ-панели.
+Версия: 3.16.1 (исправленная)
 """
 
 import os
@@ -230,7 +230,7 @@ def msk_now():
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.15 — блокировка сотрудников, города под контролем админа")
+print("  ВЕРСИЯ КОДА: 3.16.1 — карточки обращений, обработка поступлений, меню после заявок")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -252,6 +252,11 @@ except Exception as e:
 def _btn(label, payload, color="primary"):
     return {"action": {"type": "text", "label": label,
                        "payload": json.dumps(payload)}, "color": color}
+
+
+def chunks(lst, n):
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
 
 
 def main_menu():
@@ -321,23 +326,53 @@ def rating_keyboard():
     ]}
 
 
+def count_pending():
+    with db_lock:
+        row = db.execute(
+            "SELECT COUNT(*) FROM requests WHERE status='на согласовании' "
+            "AND type IN ('writeoff','supply')").fetchone()
+    return row[0]
+
+
+def count_questions():
+    with db_lock:
+        row = db.execute(
+            "SELECT COUNT(*) FROM requests WHERE type='question' "
+            "AND status='на согласовании'").fetchone()
+    return row[0]
+
+
+def count_intake():
+    with db_lock:
+        row = db.execute(
+            "SELECT COUNT(*) FROM requests WHERE type='intake' "
+            "AND status='на рассмотрении'").fetchone()
+    return row[0]
+
+
 def admin_keyboard():
-    buttons = [[_btn("📥 Заявки на согласование", {"cmd": "pending"}, "primary")],
-               [_btn("✉️ Запрос информации", {"cmd": "inforeq"}, "secondary"),
-                _btn("📨 Мои запросы", {"cmd": "myinforeq"}, "secondary")],
-               [_btn("👥 Пользователи", {"cmd": "userlist"}, "secondary"),
-                _btn("🏙 Города", {"cmd": "cities"}, "secondary")],
-               [_btn("📣 Рассылка", {"cmd": "massmail"}, "primary"),
-                _btn("🚫 Сотрудники", {"cmd": "manageusers"}, "secondary")]]
-    pending = db.execute(
-        "SELECT id FROM requests WHERE status='на согласовании' "
-        "AND type IN ('writeoff','supply') ORDER BY id LIMIT 5"
-    ).fetchall()
-    for (req_id,) in pending:
-        buttons.append([
-            _btn(f"✅ №{req_id}", {"cmd": "approve", "id": req_id}, "positive"),
-            _btn(f"❌ №{req_id}", {"cmd": "reject", "id": req_id}, "negative"),
-        ])
+    buttons = [
+        [
+            _btn(f"📥 Заявки ({count_pending()})", {"cmd": "pending"}, "primary"),
+            _btn(f"💬 Вопросы ({count_questions()})", {"cmd": "questions"}, "secondary"),
+        ],
+        [
+            _btn(f"📥 Поступления ({count_intake()})", {"cmd": "intakelist"}, "secondary"),
+            _btn("🗣 Обратная связь", {"cmd": "fblist"}, "secondary"),
+        ],
+        [
+            _btn("✉️ Запрос информации", {"cmd": "inforeq"}, "secondary"),
+            _btn("📨 Мои запросы", {"cmd": "myinforeq"}, "secondary"),
+        ],
+        [
+            _btn("👥 Пользователи", {"cmd": "userlist"}, "secondary"),
+            _btn("🏙 Города", {"cmd": "cities"}, "secondary"),
+        ],
+        [
+            _btn("📣 Рассылка", {"cmd": "massmail"}, "primary"),
+            _btn("🚫 Сотрудники", {"cmd": "manageusers"}, "secondary"),
+        ],
+    ]
     return {"one_time": False, "buttons": buttons}
 
 
@@ -453,6 +488,7 @@ def status_label(s):
             "отклонена": "❌ отклонена",
             "отвечен": "✅ отвечен",
             "на рассмотрении": "🔎 на рассмотрении",
+            "обработана": "✅ обработана",
             "принято": "✅ принято"}.get(s, s)
 
 def human_type(t):
@@ -550,6 +586,7 @@ def show_user_list(admin_id, header="👥 Пользователи бота:"):
     return numbered
 
 
+# ---------- Списки и карточки для админа ----------
 def show_pending(admin_id):
     rows = db.execute(
         "SELECT id, type, item, qty, reason, user_id, photo, urgency FROM requests "
@@ -562,15 +599,135 @@ def show_pending(admin_id):
     for r in rows:
         mark = " 📷" if r[6] else ""
         lines.append(
-            f"━━━━━━━━━━━━━━\n"
-            f"🗂 Заявка №{r[0]}{mark}\n"
-            f"{urgency_label(r[7])} · {human_type(r[1])}\n"
+            f"🗂 №{r[0]}{mark} · {urgency_label(r[7])} · {human_type(r[1])}\n"
             f"📦 {r[2]} × {r[3]}\n"
-            f"💬 Причина: {r[4]}\n"
             f"👤 vk.com/id{r[5]}"
         )
+    kb = {"one_time": False, "buttons": [
+        [_btn(f"👁 №{r[0]}", {"cmd": "card", "id": r[0], "back": "pending"}, "secondary")
+         for r in chunk]
+        for chunk in chunks(rows, 3)
+    ]}
     send(admin_id, "📥 Заявки, ждущие решения:\n\n" + "\n\n".join(lines) +
-         "\n\nРешение — кнопками ✅ / ❌ ниже.", admin_keyboard())
+         "\n\nНажмите «👁 №N», чтобы открыть карточку и принять решение.",
+         kb)
+
+
+def show_intake_list(admin_id):
+    rows = db.execute(
+        "SELECT id, reason, user_id, photo, status FROM requests "
+        "WHERE type='intake' ORDER BY id DESC LIMIT 10"
+    ).fetchall()
+    if not rows:
+        send(admin_id, "Проблем с поступлением пока не сообщали.", admin_keyboard())
+        return
+    lines = []
+    open_ids = []
+    for r in rows:
+        mark = " 📷" if r[3] else ""
+        lines.append(f"🗂 №{r[0]}{mark} · {status_label(r[4])} · vk.com/id{r[2]}\n"
+                     f"💬 {r[1][:120]}")
+        if r[4] == "на рассмотрении":
+            open_ids.append(r[0])
+    kb = {"one_time": False, "buttons": [
+        [_btn(f"👁 №{rid}", {"cmd": "card", "id": rid, "back": "intake"}, "secondary")
+         for rid in chunk]
+        for chunk in chunks(open_ids, 3) if chunk
+    ]}
+    text = "📥 Проблемы с поступлением товара:\n\n" + "\n\n".join(lines)
+    if open_ids:
+        text += "\n\nОткрытые — кнопками «👁 №N» ниже."
+    else:
+        text += "\n\nОткрытых проблем нет."
+    send(admin_id, text, kb)
+
+
+def show_questions_list(admin_id):
+    rows = db.execute(
+        "SELECT id, reason, user_id, urgency FROM requests "
+        "WHERE type='question' AND status='на согласовании' ORDER BY id"
+    ).fetchall()
+    if not rows:
+        send(admin_id, "🎉 Открытых вопросов нет — всё отвечено.", admin_keyboard())
+        return
+    lines = []
+    for r in rows:
+        lines.append(f"💬 №{r[0]} · {urgency_label(r[3])} · vk.com/id{r[2]}\n"
+                     f"❓ {r[1][:150]}")
+    kb = {"one_time": False, "buttons": [
+        [_btn(f"✏️ №{r[0]}", {"cmd": "reply", "id": r[0]}, "primary") for r in chunk]
+        for chunk in chunks(rows, 3)
+    ]}
+    send(admin_id, "💬 Открытые вопросы сотрудников:\n\n" + "\n\n".join(lines) +
+         "\n\nКнопкой «✏️ №N» можно ответить в любой момент.",
+         kb)
+
+
+def show_feedback_list(admin_id):
+    rows = db.execute(
+        "SELECT id, reason, user_id, status FROM requests "
+        "WHERE type='feedback' ORDER BY id DESC LIMIT 10"
+    ).fetchall()
+    if not rows:
+        send(admin_id, "Обратной связи пока не было.", admin_keyboard())
+        return
+    lines = [f"🗣 №{r[0]} · {status_label(r[3])} · vk.com/id{r[2]}\n💬 {r[1][:150]}"
+             for r in rows]
+    ids = [r[0] for r in rows]
+    kb = {"one_time": False, "buttons": [
+        [_btn(f"👁 №{rid}", {"cmd": "card", "id": rid, "back": "fb"}, "secondary")
+         for rid in chunk]
+        for chunk in chunks(ids, 3)
+    ]}
+    send(admin_id, "🗣 Обратная связь от сотрудников:\n\n" + "\n\n".join(lines), kb)
+
+
+def show_request_card(admin_id, req_id, backto="pending"):
+    """Карточка обращения: все детали + кнопки решения."""
+    try:
+        req_id = int(req_id)
+    except (TypeError, ValueError):
+        send(admin_id, "Не понял номер обращения.", admin_keyboard())
+        return
+    row = db.execute(
+        "SELECT id, user_id, type, item, qty, reason, photo, urgency, status, creator "
+        "FROM requests WHERE id=?", (req_id,)
+    ).fetchone()
+    if not row:
+        send(admin_id, f"Обращение №{req_id} не нашлось — возможно, было удалено.",
+             admin_keyboard())
+        return
+    req_id, req_user, rtype, item, qty, reason, photo, urgency, status, creator = row
+    body = (
+        f"🗂 Обращение №{req_id}\n"
+        f"{human_type(rtype)} · {status_label(status)}\n"
+        f"{urgency_label(urgency)}\n"
+        f"👤 vk.com/id{req_user} ({get_city(req_user) or 'город не указан'})\n"
+    )
+    if item and item != "-":
+        body += f"📦 {item} × {qty}\n"
+    if reason:
+        body += f"💬 {reason}\n"
+    if photo:
+        body += "📷 Фото — во вложенном сообщении\n"
+    if creator:
+        body += f"✉️ Запрос создал vk.com/id{creator}\n"
+
+    buttons = []
+    if rtype in ("writeoff", "supply") and status == "на согласовании":
+        buttons.append([
+            _btn("✅ Согласовать", {"cmd": "approve", "id": req_id, "back": backto}, "positive"),
+            _btn("❌ Отклонить", {"cmd": "reject", "id": req_id, "back": backto}, "negative"),
+        ])
+    if rtype == "intake" and status == "на рассмотрении":
+        buttons.append([
+            _btn("✅ Обработано", {"cmd": "intakedone", "id": req_id}, "positive"),
+        ])
+    back_label = {"pending": "к заявкам", "intake": "к поступлениям",
+                  "fb": "к обратной связи", "questions": "к вопросам"}.get(backto, "к списку")
+    buttons.append([_btn(f"↩️ {back_label}", {"cmd": "cardback", "val": backto}, "secondary")])
+    send(admin_id, body, {"one_time": True, "buttons": buttons},
+         attachment=photo or None)
 
 
 def show_my_info_requests(admin_id):
@@ -598,6 +755,61 @@ def handle_admin_command(admin_id, payload):
             send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         show_pending(admin_id)
+    elif cmd == "intakelist":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        show_intake_list(admin_id)
+    elif cmd == "questions":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        show_questions_list(admin_id)
+    elif cmd == "fblist":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        show_feedback_list(admin_id)
+    elif cmd == "card":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        show_request_card(admin_id, payload.get("id"), payload.get("back", "pending"))
+    elif cmd == "cardback":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        backto = payload.get("val", "pending")
+        if backto == "intake":
+            show_intake_list(admin_id)
+        elif backto == "fb":
+            show_feedback_list(admin_id)
+        elif backto == "questions":
+            show_questions_list(admin_id)
+        else:
+            show_pending(admin_id)
+    elif cmd == "intakedone":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        req_id = payload.get("id")
+        row = db.execute(
+            "SELECT user_id FROM requests WHERE id=? AND type='intake'", (req_id,)
+        ).fetchone()
+        if not row:
+            send(admin_id, f"Обращение №{req_id} не нашлось.",
+                 admin_keyboard())
+            return
+        with db_lock:
+            db.execute("UPDATE requests SET status='обработана' WHERE id=?", (req_id,))
+            db.commit()
+        send(admin_id, f"Готово! Проблема с поступлением №{req_id} отмечена обработанной.",
+             admin_keyboard())
+        try:
+            send(row[0], f"✅ Ваша проблема с поступлением товара №{req_id} обработана "
+                         f"администратором. Спасибо за внимательность!")
+        except Exception as e:
+            print(f"  Не удалось уведомить сотрудника: {e}")
     elif cmd == "userlist":
         if not is_admin(admin_id):
             send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
@@ -674,13 +886,15 @@ def handle_admin_command(admin_id, payload):
             "SELECT user_id, type, item, qty FROM requests WHERE id=?", (req_id,)
         ).fetchone()
         if not row:
-            send(admin_id, f"Заявка №{req_id} не нашлась — возможно, её уже обработали.", admin_keyboard())
+            send(admin_id, f"Заявка №{req_id} не нашлась — возможно, её уже обработали.",
+                 admin_keyboard())
             return
         set_state(admin_id, {
             "type": "decision", "step": "comment",
             "req_id": req_id,
             "decision": "согласована" if cmd == "approve" else "отклонена",
             "req_user": row[0], "item": row[2], "qty": row[3],
+            "back": payload.get("back", "pending"),
         })
         emoji = "✅" if cmd == "approve" else "❌"
         send(admin_id,
@@ -702,7 +916,7 @@ def finish_decision(admin_id, st, comment_text):
         pop_state(admin_id)
         send(admin_id,
              "🙂 Похоже, я потерял контекст заявки — ничего не испортил, не волнуйтесь.\n"
-             "Нажмите ✅ или ❌ напротив нужной заявки ещё раз.",
+             "Нажмите «📥 Заявки» и откройте карточку заново.",
              admin_keyboard())
         return
 
@@ -710,7 +924,8 @@ def finish_decision(admin_id, st, comment_text):
         db.execute("UPDATE requests SET status=?, admin_comment=? WHERE id=?",
                    (decision, comment_text or None, req_id))
         db.commit()
-    send(admin_id, f"Готово! Заявка №{req_id} — {status_label(decision)}.", admin_keyboard())
+    send(admin_id, f"Готово! Заявка №{req_id} — {status_label(decision)}.",
+         admin_keyboard())
     head = "✅ Хорошая новость" if decision == "согласована" else "❌ Решение по заявке"
     tail = f"\n\n💬 Комментарий администратора: {comment_text}" if comment_text else ""
     try:
@@ -812,7 +1027,8 @@ def handle_message(user_id, text, payload, obj, msg_id):
         if st and st.get("type") == "decision":
             finish_decision(user_id, st, None)
         else:
-            send(user_id, "Здесь нет активного решения — нажмите ✅ или ❌ в «📥 Заявках на согласование».",
+            send(user_id, "Здесь нет активного решения — откройте карточку заявки "
+                          "через «📥 Заявки» в админ-панели.",
                  admin_keyboard() if is_admin(user_id) else None)
         return
     if cmd == "nophoto":
@@ -827,7 +1043,11 @@ def handle_message(user_id, text, payload, obj, msg_id):
             notify_admins(
                 f"📥 Проблема с поступлением товара №{req_id} "
                 f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n"
-                f"{st.get('text', '')}\n\n(без фото)"
+                f"{st.get('text', '')}\n\n(без фото)",
+                keyboard={"one_time": False, "buttons": [
+                    [_btn(f"👁 Карточка №{req_id}",
+                          {"cmd": "card", "id": req_id, "back": "intake"}, "secondary")]
+                ]},
             )
         elif st and st.get("type") == "infoanswer" and st.get("step") == "photo":
             req_id = st["req_id"]
@@ -835,7 +1055,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
             with db_lock:
                 db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
                 db.commit()
-            send(user_id, "Ответ отправлен, спасибо! 🙌")
+            send(user_id, "Ответ отправлен, спасибо! 🙌", main_menu())
             notify_admins(
                 f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n\n{st['text']}"
             )
@@ -878,9 +1098,10 @@ def handle_message(user_id, text, payload, obj, msg_id):
     if cmd == "urgency":
         st = get_state(user_id)
         t = payload.get("t")
-        if (not st or st.get("step") != "urgency") and t in ("writeoff", "supply"):
+        if (not st or st.get("step") != "urgency") and t in ("writeoff", "supply", "question"):
             print(f"  Состояние потеряно, восстанавливаю по payload: t={t}")
-            st = {"type": t, "step": "urgency"}
+            prev_text = st.get("text", "") if st else ""
+            st = {"type": t, "step": "urgency", "text": prev_text}
         if st and st.get("step") == "urgency":
             st["urgency"] = payload.get("val", "обычная")
             if st["type"] == "question":
@@ -889,7 +1110,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 pop_state(user_id)
                 send(user_id, f"Отлично! Вопрос №{req_id} улетел администратору "
                               f"({urgency_label(st['urgency'])}) 📨\n"
-                              f"Ответ придёт в этот диалог — ждите.")
+                              f"Ответ придёт в этот диалог — ждите.", main_menu())
                 notify_admins(
                     f"💬 Вопрос №{req_id} ({urgency_label(st['urgency'])}) "
                     f"от vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n{st.get('text', '')}",
@@ -910,7 +1131,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
 
     if cmd == "my":
         rows = db.execute(
-            "SELECT id, type, item, qty, status, photo, urgency, admin_comment FROM requests "
+            "SELECT id, type, item, qty, status, photo, urgency, admin_comment, reason FROM requests "
             "WHERE user_id=? AND type!='info_request' ORDER BY id DESC LIMIT 20",
             (user_id,),
         ).fetchall()
@@ -927,8 +1148,10 @@ def handle_message(user_id, text, payload, obj, msg_id):
                     f"{urgency_label(r[6])} · {human_type(r[1])}")
             if r[2] and r[2] != "-":
                 line += f"\n📦 {r[2]} × {r[3]}"
+            if r[1] in ("intake", "feedback") and r[8]:
+                line += f"\n💬 {r[8][:150]}"
             if r[7]:
-                line += f"\n💬 {r[7][:150]}"
+                line += f"\n💬 Комментарий: {r[7][:150]}"
             lines.append(line)
         for r in inforeq_rows:
             lines.append(f"━━━━━━━━━━━━━━\n"
@@ -943,7 +1166,8 @@ def handle_message(user_id, text, payload, obj, msg_id):
 
     # --- Кнопки админа ---
     if cmd in ("admin", "pending", "approve", "reject", "reply", "inforeq",
-               "myinforeq", "userlist", "massmail", "cities", "manageusers"):
+               "myinforeq", "userlist", "massmail", "cities", "manageusers",
+               "card", "cardback", "intakelist", "fblist", "questions", "intakedone"):
         handle_admin_command(user_id, payload)
         return
 
@@ -1008,6 +1232,9 @@ def handle_message(user_id, text, payload, obj, msg_id):
             if row:
                 try:
                     send(row[0], f"📬 Ответ на ваш вопрос №{req_id}:\n\n{answer_text}")
+                    with db_lock:
+                        db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
+                        db.commit()
                     send(user_id, f"Ответ на №{req_id} отправлен ✅")
                 except Exception:
                     send(user_id, "Увы, ответ не ушёл — пользователь не писал боту первым.")
@@ -1168,6 +1395,10 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 f"{st.get('text', '')}\n"
                 f"📷 Фото — во вложенном пересланном сообщении.",
                 forward=[msg_id],
+                keyboard={"one_time": False, "buttons": [
+                    [_btn(f"👁 Карточка №{req_id}",
+                          {"cmd": "card", "id": req_id, "back": "intake"}, "secondary")]
+                ]},
             )
             return
 
@@ -1181,7 +1412,11 @@ def handle_message(user_id, text, payload, obj, msg_id):
                  main_menu())
             notify_admins(
                 f"🗣 Обратная связь №{req_id} "
-                f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n{text[:800]}"
+                f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n{text[:800]}",
+                keyboard={"one_time": False, "buttons": [
+                    [_btn(f"👁 Карточка №{req_id}",
+                          {"cmd": "card", "id": req_id, "back": "fb"}, "secondary")]
+                ]},
             )
             return
 
@@ -1207,7 +1442,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
             with db_lock:
                 db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
                 db.commit()
-            send(user_id, "Ответ отправлен, спасибо! 🙌")
+            send(user_id, "Ответ отправлен, спасибо! 🙌", main_menu())
             notify_admins(
                 f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id} "
                 f"({get_city(user_id) or 'город не указан'}):\n\n{st['text']}",
@@ -1224,9 +1459,13 @@ def handle_message(user_id, text, payload, obj, msg_id):
             if row:
                 try:
                     send(row[0], f"📬 Ответ на ваш вопрос №{req_id}:\n\n{text}")
+                    with db_lock:
+                        db.execute("UPDATE requests SET status='отвечен' WHERE id=?", (req_id,))
+                        db.commit()
                     send(user_id, f"Ответ на №{req_id} отправлен ✅", admin_keyboard())
                 except Exception:
-                    send(user_id, "Увы, ответ не ушёл — пользователь не писал боту первым.")
+                    send(user_id, "Увы, ответ не ушёл — пользователь не писал боту первым.",
+                         admin_keyboard())
             else:
                 send(user_id, f"Хм, вопрос №{req_id} не нашёлся.", admin_keyboard())
             return
@@ -1269,12 +1508,17 @@ def handle_message(user_id, text, payload, obj, msg_id):
             req_id = save_request(user_id, st["type"], st["item"], st["qty"],
                                   text[:500], urgency=st.get("urgency", "обычная"))
             send(user_id, f"Готово! Заявка №{req_id} улетела на согласование ✅\n"
-                          f"Как только администратор решит — сразу сообщу вам.")
+                          f"Как только администратор решит — сразу сообщу вам.",
+                 main_menu())
             notify_admins(
                 f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}) "
                 f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n"
                 f"📦 {st['item']} × {st['qty']}\n"
-                f"💬 Причина: {text[:200]}"
+                f"💬 Причина: {text[:200]}",
+                keyboard={"one_time": False, "buttons": [
+                    [_btn(f"👁 Карточка №{req_id}",
+                          {"cmd": "card", "id": req_id, "back": "pending"}, "secondary")]
+                ]},
             )
             return
         # --- Заявка на списание: фото ---
@@ -1290,7 +1534,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
             req_id = save_request(user_id, st["type"], st["item"], st["qty"],
                                   st["reason"], photos[0], st.get("urgency", "обычная"))
             send(user_id, f"Готово! Заявка №{req_id} создана с фото ✅\n"
-                          f"О решении сообщу здесь же — ждите.")
+                          f"О решении сообщу здесь же — ждите.", main_menu())
             notify_admins(
                 f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}) "
                 f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n"
@@ -1298,6 +1542,10 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 f"💬 Причина: {st['reason'][:200]}\n"
                 f"📷 Фото — во вложенном пересланном сообщении.",
                 forward=[msg_id],
+                keyboard={"one_time": False, "buttons": [
+                    [_btn(f"👁 Карточка №{req_id}",
+                          {"cmd": "card", "id": req_id, "back": "pending"}, "secondary")]
+                ]},
             )
             return
         print(f"  Странное состояние у {user_id}: {st}")
