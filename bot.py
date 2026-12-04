@@ -293,7 +293,7 @@ def finish_decision(admin_id, comment_text):
 def handle_message(user_id, text, payload, obj):
     cmd = payload.get("cmd") if payload else None
 
-    if cmd:
+     if cmd and cmd != "urgency":
         STATE.pop(user_id, None)
 
     # --- Кнопки создания заявок ---
