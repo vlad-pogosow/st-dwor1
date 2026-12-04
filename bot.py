@@ -3,8 +3,9 @@
 Бот ВК для склада: заявки на списание (с фото), расходники, вопросы,
 срочность заявок, запросы информации от админа с ответом и фото,
 комментарий администратора, кнопки отмены,
-утренние и вечерние сообщения по графику, вечерняя оценка склада.
-Версия: 3.10 (вечернее сообщение заранее, за END_OFFSET_MIN до конца смены)
+утренние и вечерние сообщения по графику, вечерняя оценка склада,
+выбор города, список пользователей, массовая рассылка с файлами.
+Версия: 3.11 (города, список пользователей, рассылка с файлами)
 """
 
 import os
@@ -43,6 +44,8 @@ DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "warehouse.db"))
 # За сколько минут до конца смены отправлять вечернее сообщение
 END_OFFSET_MIN = 30
 
+CITIES = ["Ярославль", "Рыбинск"]
+
 # ---------- База данных ----------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.execute("""
@@ -76,6 +79,7 @@ db.commit()
 # Сотрудники, которые писали боту (для рассылок)
 db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)")
 db.commit()
+_add_column("users", "city", "TEXT")
 
 # Оценки склада
 db.execute("""CREATE TABLE IF NOT EXISTS ratings (
@@ -131,16 +135,37 @@ def pop_state(user_id):
             print(f"  pop_state ОШИБКА: {e}")
 
 def register_user(user_id):
+    """Возвращает True, если пользователь новый."""
     with db_lock:
-        try:
-            db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-            db.commit()
-        except Exception:
-            pass
+        cur = db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        db.commit()
+        return cur.rowcount > 0
+
+def get_city(user_id):
+    with db_lock:
+        row = db.execute("SELECT city FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return row[0] if row and row[0] else None
+
+def set_city(user_id, city):
+    with db_lock:
+        db.execute("UPDATE users SET city=? WHERE user_id=?", (city, user_id))
+        db.commit()
 
 def all_users():
     with db_lock:
         return [r[0] for r in db.execute("SELECT user_id FROM users").fetchall()]
+
+def users_by_city(city):
+    with db_lock:
+        if city == "все":
+            return [r[0] for r in db.execute("SELECT user_id FROM users").fetchall()]
+        return [r[0] for r in db.execute(
+            "SELECT user_id FROM users WHERE city=?", (city,)).fetchall()]
+
+def user_list_with_cities():
+    with db_lock:
+        return db.execute(
+            "SELECT user_id, city FROM users ORDER BY city, user_id").fetchall()
 
 def was_sent(day, kind):
     with db_lock:
@@ -178,7 +203,7 @@ def msk_now():
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.10 — вечернее сообщение за 30 минут до конца смены")
+print("  ВЕРСИЯ КОДА: 3.11 — города, список пользователей, рассылка с файлами")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -210,6 +235,22 @@ def main_menu():
          _btn("💬 Задать вопрос", {"cmd": "question"}, "secondary")],
         [_btn("⚙️ Админ-панель", {"cmd": "admin"}, "secondary"),
          _btn("❓ Помощь", {"cmd": "help"}, "primary")],
+    ]}
+
+
+def city_keyboard():
+    return {"one_time": True, "buttons": [
+        [_btn("🏙 Ярославль", {"cmd": "setcity", "val": "Ярославль"}, "primary"),
+         _btn("🏭 Рыбинск", {"cmd": "setcity", "val": "Рыбинск"}, "primary")],
+    ]}
+
+
+def mass_city_keyboard():
+    return {"one_time": True, "buttons": [
+        [_btn("🏙 Ярославль", {"cmd": "masscity", "val": "Ярославль"}, "primary"),
+         _btn("🏭 Рыбинск", {"cmd": "masscity", "val": "Рыбинск"}, "primary")],
+        [_btn("🌍 Все города", {"cmd": "masscity", "val": "все"}, "secondary"),
+         _btn("↩️ Отмена", {"cmd": "cancel"}, "negative")],
     ]}
 
 
@@ -245,7 +286,9 @@ def rating_keyboard():
 def admin_keyboard():
     buttons = [[_btn("📥 Заявки на согласование", {"cmd": "pending"}, "primary")],
                [_btn("✉️ Запрос информации", {"cmd": "inforeq"}, "secondary"),
-                _btn("📨 Мои запросы", {"cmd": "myinforeq"}, "secondary")]]
+                _btn("📨 Мои запросы", {"cmd": "myinforeq"}, "secondary")],
+               [_btn("📣 Рассылка", {"cmd": "massmail"}, "positive"),
+                _btn("👥 Пользователи", {"cmd": "userlist"}, "secondary")]]
     pending = db.execute(
         "SELECT id FROM requests WHERE status='на согласовании' AND type!='info_request' "
         "ORDER BY id LIMIT 5"
@@ -274,14 +317,18 @@ def send(user_id, text, keyboard=None, attachment=None, forward=None):
     vk.messages.send(**params)
 
 
-def broadcast(text, keyboard=None):
-    """Рассылка всем, кто писал боту."""
-    for uid in all_users():
+def broadcast(text, city="все", keyboard=None, attachment=None, forward=None):
+    """Рассылка всем пользователям города (или всем)."""
+    targets = users_by_city(city)
+    delivered = 0
+    for uid in targets:
         try:
-            send(uid, text, keyboard)
+            send(uid, text, keyboard, attachment, forward)
+            delivered += 1
         except Exception as e:
             print(f"  Рассылка: не доставлено vk.com/id{uid}: {e}")
         time.sleep(0.4)  # бережём лимиты ВК
+    return delivered, len(targets)
 
 
 def notify_admins(text, keyboard=None, attachment=None, forward=None):
@@ -300,6 +347,17 @@ def extract_photos(obj):
             if p.get("owner_id") and p.get("id"):
                 photos.append(f"photo{p['owner_id']}_{p['id']}")
     return photos
+
+
+def extract_attachments(obj):
+    """Все вложения: фото, документы, аудио и т.п."""
+    atts = []
+    for att in obj.get("attachments") or []:
+        t = att.get("type")
+        item = att.get(t) or {}
+        if item.get("owner_id") and item.get("id"):
+            atts.append(f"{t}{item['owner_id']}_{item['id']}")
+    return atts
 
 
 # ---------- Тексты ----------
@@ -344,9 +402,17 @@ HELP_TEXT = (
     "💬 Задать вопрос — напишите вопрос, я передам его администратору, "
     "а ответ пришлю вам сюда.\n\n"
     "📋 Мои заявки — здесь видно статус каждой заявки и комментарии администратора.\n\n"
+    "🏙 Ваш город спрашиваю один раз при знакомстве — по нему админ понимает, "
+    "к какой площадке вы относитесь.\n\n"
     "🌅 В начале рабочего дня я напомню проверить склад, а за полчаса до конца — "
     "оценить его состояние от 1 до 10.\n\n"
     "↩️ На любом шаге есть кнопка «Отмена» — нажмите её, и я всё сброшу."
+)
+
+CITY_PROMPT = (
+    "Привет! Я бот склада 📦\n\n"
+    "Прежде чем начнём — из какого вы города? Это нужно, чтобы заявки и "
+    "рассылки доходили до нужной площадки."
 )
 
 
@@ -385,6 +451,24 @@ def save_rating(user_id, value):
 def parse_user_id(text):
     digits = re.sub(r"\D", "", text or "")
     return int(digits) if digits else 0
+
+
+def show_user_list(admin_id, header="👥 Пользователи бота:"):
+    rows = user_list_with_cities()
+    if not rows:
+        send(admin_id, "Пока пользователей нет — как только кто-то напишет боту, "
+                       "он появится в списке.", admin_keyboard())
+        return []
+    lines = []
+    numbered = []
+    for i, (uid, city) in enumerate(rows, 1):
+        city_s = city or "не указан"
+        lines.append(f"{i}. vk.com/id{uid} · {city_s}")
+        numbered.append(uid)
+    send(admin_id, header + "\n\n" + "\n".join(lines) +
+         "\n\nДля запроса информации введите номер из списка или ID.",
+         admin_keyboard())
+    return numbered
 
 
 def show_pending(admin_id):
@@ -435,14 +519,26 @@ def handle_admin_command(admin_id, payload):
             send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         show_pending(admin_id)
+    elif cmd == "userlist":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        show_user_list(admin_id)
     elif cmd == "inforeq":
         if not is_admin(admin_id):
             send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
-        set_state(admin_id, {"type": "inforeq", "step": "target"})
-        send(admin_id, "✉️ Кому отправить запрос? Введите ID пользователя:\n"
-                       "(подойдёт и vk.com/id210335345, и просто 210335345)",
-             cancel_kb())
+        numbered = show_user_list(admin_id, header="✉️ Кому отправить запрос? Выберите из списка:")
+        set_state(admin_id, {
+            "type": "inforeq", "step": "target",
+            "targets": {str(i + 1): uid for i, uid in enumerate(numbered)},
+        })
+    elif cmd == "massmail":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        set_state(admin_id, {"type": "massmail", "step": "city"})
+        send(admin_id, "📣 Рассылка. Какому городу отправим?", mass_city_keyboard())
     elif cmd == "myinforeq":
         if not is_admin(admin_id):
             send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
@@ -535,10 +631,35 @@ def handle_rate(user_id, value):
     )
 
 
+def ask_city(user_id):
+    set_state(user_id, {"type": "setcity"})
+    send(user_id, CITY_PROMPT, city_keyboard())
+
+
 def handle_message(user_id, text, payload, obj, msg_id):
     cmd = payload.get("cmd") if payload else None
     print(f"Входящее: user={user_id} cmd={cmd} text={text[:60]!r} msg_id={msg_id}")
-    register_user(user_id)
+    is_new = register_user(user_id)
+
+    # --- Новички (кроме админов) сначала выбирают город ---
+    if not is_admin(user_id) and not get_city(user_id) and cmd != "setcity":
+        if cmd:  # нажали кнопку из старого меню — сбрасываем и просим город
+            pop_state(user_id)
+        ask_city(user_id)
+        return
+
+    # --- Выбор города ---
+    if cmd == "setcity":
+        city = payload.get("val")
+        if city in CITIES:
+            set_city(user_id, city)
+            pop_state(user_id)
+            send(user_id, f"Отлично, ваш город — {city} 🏙\n\n"
+                          f"Теперь я всегда знаю, куда вас относить. "
+                          f"Выберите действие 👇", main_menu())
+        else:
+            ask_city(user_id)
+        return
 
     # --- Оценка склада (работает в любой момент) ---
     if cmd == "rate":
@@ -616,7 +737,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
                               f"Ответ придёт в этот диалог — ждите.")
                 notify_admins(
                     f"💬 Вопрос №{req_id} ({urgency_label(st['urgency'])}) "
-                    f"от vk.com/id{user_id}:\n\n{st.get('text', '')}",
+                    f"от vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n{st.get('text', '')}",
                     keyboard={"one_time": False, "buttons": [
                         [_btn("✏️ Ответить", {"cmd": "reply", "id": req_id}, "primary")]
                     ]},
@@ -665,22 +786,9 @@ def handle_message(user_id, text, payload, obj, msg_id):
         return
 
     # --- Кнопки админа ---
-    if cmd in ("admin", "pending", "approve", "reject", "reply", "inforeq", "myinforeq"):
+    if cmd in ("admin", "pending", "approve", "reject", "reply", "inforeq",
+               "myinforeq", "userlist", "massmail"):
         handle_admin_command(user_id, payload)
-        return
-
-    # --- Кнопка ответа на запрос информации ---
-    if cmd == "answerinfo":
-        req_id = payload.get("id")
-        row = db.execute(
-            "SELECT id FROM requests WHERE id=? AND type='info_request' AND user_id=?",
-            (req_id, user_id),
-        ).fetchone()
-        if not row:
-            send(user_id, f"Запрос №{req_id} не нашёлся или адресован не вам.")
-            return
-        set_state(user_id, {"type": "infoanswer", "step": "text", "req_id": req_id})
-        send(user_id, f"✏️ Пишите ответ на запрос №{req_id}.", cancel_kb())
         return
 
     st = get_state(user_id)
@@ -707,6 +815,29 @@ def handle_message(user_id, text, payload, obj, msg_id):
                  admin_keyboard() if is_admin(user_id) else main_menu())
             return
 
+        # --- Массовая рассылка ---
+        if st["type"] == "massmail":
+            if st["step"] == "city":
+                # сюда попадём, только если админ написал текстом вместо кнопки
+                send(user_id, "Выберите город кнопкой ниже 🏙", mass_city_keyboard())
+                return
+            if st["step"] == "compose":
+                city = st["city"]
+                atts = extract_attachments(obj)
+                delivered, total = broadcast(
+                    f"📣 Рассылка от администратора:\n\n{text}",
+                    city=city,
+                    forward=[msg_id] if atts else None,
+                )
+                pop_state(user_id)
+                send(user_id,
+                     f"Готово! Рассылка доставлена: {delivered} из {total} "
+                     f"({city if city != 'все' else 'все города'}) 📤"
+                     + ("" if atts else "\n\nОбратите внимание: файлов в сообщении я не нашёл — "
+                                        "если планировали что-то прикрепить, оно не уехало."),
+                     admin_keyboard())
+                return
+
         # --- Решение по заявке: комментарий ---
         if st["type"] == "decision" and st["step"] == "comment":
             comment = None if text.lower() == "без комментария" else text[:500]
@@ -715,9 +846,16 @@ def handle_message(user_id, text, payload, obj, msg_id):
 
         # --- Админ создаёт запрос информации ---
         if st["type"] == "inforeq" and st["step"] == "target":
-            target = parse_user_id(text)
+            targets = st.get("targets", {})
+            target = 0
+            if text.strip().isdigit() and text.strip() in targets:
+                target = int(targets[text.strip()])
+            else:
+                guess = parse_user_id(text)
+                if guess and (guess in all_users() or guess not in [int(v) for v in targets.values()]):
+                    target = guess
             if not target or target < 1:
-                send(user_id, "Не понял ID 🙂 Введите просто число, например: 210335345",
+                send(user_id, "Не понял 🙂 Введите номер из списка (например: 1) или ID пользователя.",
                      cancel_kb())
                 return
             st["target"] = target
@@ -770,7 +908,8 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 db.commit()
             send(user_id, "Ответ отправлен, спасибо! 🙌")
             notify_admins(
-                f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n\n{st['text']}",
+                f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id} "
+                f"({get_city(user_id) or 'город не указан'}):\n\n{st['text']}",
                 attachment=photo,
                 forward=[msg_id] if photo else None,
             )
@@ -831,10 +970,10 @@ def handle_message(user_id, text, payload, obj, msg_id):
             send(user_id, f"Готово! Заявка №{req_id} улетела на согласование ✅\n"
                           f"Как только администратор решит — сразу сообщу вам.")
             notify_admins(
-                f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}):\n\n"
+                f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}) "
+                f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n"
                 f"📦 {st['item']} × {st['qty']}\n"
-                f"💬 Причина: {text[:200]}\n"
-                f"👤 vk.com/id{user_id}"
+                f"💬 Причина: {text[:200]}"
             )
             return
         # --- Заявка на списание: фото ---
@@ -852,18 +991,17 @@ def handle_message(user_id, text, payload, obj, msg_id):
             send(user_id, f"Готово! Заявка №{req_id} создана с фото ✅\n"
                           f"О решении сообщу здесь же — ждите.")
             notify_admins(
-                f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}):\n\n"
+                f"🆕 Новая заявка №{req_id} ({urgency_label(st.get('urgency', 'обычная'))}) "
+                f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n\n"
                 f"📦 {st['item']} × {st['qty']}\n"
                 f"💬 Причина: {st['reason'][:200]}\n"
-                f"👤 vk.com/id{user_id}\n"
                 f"📷 Фото — во вложенном пересланном сообщении.",
                 forward=[msg_id],
             )
             return
         print(f"  Странное состояние у {user_id}: {st}")
 
-    send(user_id, "Привет! Я бот склада 📦 Помогу оформить заявку или задать вопрос. "
-                  "Выберите действие 👇", main_menu())
+    send(user_id, "Выберите действие 👇", main_menu())
 
 
 # ---------- Планировщик рабочего дня ----------
