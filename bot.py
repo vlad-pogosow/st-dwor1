@@ -5,10 +5,11 @@
 комментарий администратора, кнопки отмены,
 утренние и вечерние сообщения по графику, вечерняя оценка склада,
 города (выбор при знакомстве, смена только админом), список пользователей,
-массовая рассылка с файлами, проблемы с поступлением товара, обратная связь,
-блокировка сотрудников, карточки обращений в админ-панели,
-фото в карточках через пересылку, кнопки ответа на запросы в «Моих заявках».
-Версия: 3.16.4
+массовая рассылка с перезаливом фото от имени сообщества, проблемы с
+поступлением товара, обратная связь, блокировка сотрудников,
+карточки обращений в админ-панели, фото в карточках через пересылку,
+кнопки ответа на запросы в «Моих заявках».
+Версия: 3.16.6
 """
 
 import os
@@ -18,6 +19,7 @@ import json
 import time
 import sqlite3
 import threading
+import requests
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
@@ -232,7 +234,7 @@ def msk_now():
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.16.4 — рассылка, фото в карточках, ответы на запросы в «Моих заявках»")
+print("  ВЕРСИЯ КОДА: 3.16.6 — рассылка с перезаливом фото от имени сообщества")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -240,6 +242,9 @@ print("  База данных:", DB_PATH)
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
+
+from vk_api.upload import VkUpload
+upload = VkUpload(vk_session)
 
 try:
     longpoll = VkBotLongPoll(vk_session, GROUP_ID)
@@ -402,13 +407,13 @@ def send(user_id, text, keyboard=None, attachment=None, forward=None):
     vk.messages.send(**params)
 
 
-def broadcast(text, city="все", keyboard=None, attachment=None):
+def broadcast(text, city="все", keyboard=None, attachment=None, forward=None):
     """Рассылка всем активным пользователям города (или всем)."""
     targets = users_by_city(city)
     delivered = 0
     for uid in targets:
         try:
-            send(uid, text, keyboard, attachment)
+            send(uid, text, keyboard, attachment, forward)
             delivered += 1
         except Exception as e:
             print(f"  Рассылка: не доставлено vk.com/id{uid}: {e}")
@@ -443,6 +448,40 @@ def extract_attachments(obj):
         if item.get("owner_id") and item.get("id"):
             atts.append(f"{t}{item['owner_id']}_{item['id']}")
     return atts
+
+
+def reupload_photos(obj):
+    """Скачивает фото из сообщения админа и перезаливает от имени сообщества.
+    Возвращает список вложений, которые можно прикладывать к рассылке."""
+    result = []
+    for att in obj.get("attachments") or []:
+        if att.get("type") != "photo":
+            continue
+        p = att.get("photo", {})
+        sizes = p.get("sizes") or []
+        url = None
+        if sizes:
+            best = max(sizes, key=lambda s: (s.get("width") or 0) * (s.get("height") or 0))
+            url = best.get("url")
+        if not url:
+            continue
+        tmp = f"broadcast_{p.get('owner_id')}_{p.get('id')}.jpg"
+        try:
+            r = requests.get(url, timeout=10)
+            r.raise_for_status()
+            with open(tmp, "wb") as f:
+                f.write(r.content)
+            saved = upload.photo_messages(tmp)
+            if saved:
+                result.append(f"photo{saved[0]['owner_id']}_{saved[0]['id']}")
+        except Exception as e:
+            print(f"  Перезалив фото не удался: {e}")
+        finally:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    return result
 
 
 # ---------- Тексты ----------
@@ -1303,7 +1342,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 return
             if st["step"] == "compose":
                 city = st["city"]
-                atts = extract_attachments(obj)
+                atts = reupload_photos(obj)
                 delivered, total = broadcast(
                     f"📣 Рассылка от администратора:\n\n{text}",
                     city=city,
@@ -1313,7 +1352,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 send(user_id,
                      f"Готово! Рассылка доставлена: {delivered} из {total} "
                      f"({city if city != 'все' else 'все города'}) 📤"
-                     + ("" if atts else "\n\nОбратите внимание: файлов в сообщении я не нашёл — "
+                     + ("" if atts else "\n\nОбратите внимание: фото в сообщении я не нашёл — "
                                         "если планировали что-то прикрепить, оно не уехало."),
                      admin_keyboard())
                 return
