@@ -105,12 +105,14 @@ def admin_keyboard():
 
 # ---------- Отправка ----------
 def send(user_id, text, keyboard=None):
-    vk.messages.send(
-        user_id=user_id,
-        message=text,
-        random_id=vk_api.utils.get_random_id(),
-        keyboard=keyboard if keyboard is not None else main_menu(),
-    )
+    params = {
+        "user_id": user_id,
+        "message": text,
+        "random_id": vk_api.utils.get_random_id(),
+    }
+    if keyboard is not None:
+        params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
+    vk.messages.send(**params)
 
 
 def notify_admins(text):
