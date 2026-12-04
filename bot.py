@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
 Бот ВК для склада: заявки на списание, заявки на расходники, вопросы.
-Запуск: python bot.py (переменные читаются из файла .env рядом с bot.py)
+Запуск: python bot.py (переменные читаются из окружения или .env)
 """
 
 import os
+import re
+import sys
 import json
 import sqlite3
 
@@ -12,13 +14,28 @@ from dotenv import load_dotenv
 import vk_api
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 
+# Логи сразу пишутся в вывод контейнера (иначе print копится в буфере)
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 # ---------- Конфигурация из окружения ----------
 load_dotenv()
 
-VK_TOKEN = os.getenv("VK_TOKEN", "")
-GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))
-ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x]
-DB_PATH = os.getenv("DB_PATH", "warehouse.db")
+# Токен: сначала своя переменная, потом стандартная от хостинга
+VK_TOKEN = os.getenv("VK_TOKEN") or os.getenv("BOT_TOKEN", "")
+GROUP_ID = int(os.getenv("VK_GROUP_ID", "0") or 0)
+ADMIN_IDS = [int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_IDS", ""))]
+
+# База данных: хостинг сохраняет только папку /app/data
+DATA_DIR = os.getenv("DATA_DIR", "/app/data")
+try:
+    os.makedirs(DATA_DIR, exist_ok=True)
+except Exception:
+    DATA_DIR = "."
+DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "warehouse.db"))
 
 # ---------- База данных ----------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -36,9 +53,23 @@ db.execute("""
 db.commit()
 
 # ---------- VK ----------
+print("Стартовая проверка:")
+print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
+print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
+print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
+print("  База данных:", DB_PATH)
+
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
-longpoll = VkBotLongPoll(vk_session, GROUP_ID)
+
+try:
+    longpoll = VkBotLongPoll(vk_session, GROUP_ID)
+except Exception as e:
+    print("ОШИБКА подключения к ВК:", e)
+    print("Проверьте: 1) VK_TOKEN действителен и имеет права 'Управление сообществом' + 'Сообщения сообщества';")
+    print("2) VK_GROUP_ID — число без 'club' и минуса;")
+    print("3) Long Poll API включён в сообществе (Управление -> Работа с API).")
+    raise
 
 STATE = {}  # user_id -> {"type": ..., "step": ..., "item": ..., "qty": ...}
 
