@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 Бот ВК для склада: заявки на списание (с фото), расходники, вопросы,
-срочность заявок, запросы информации от админа с ответом и фото.
+срочность заявок, запросы информации от админа с ответом и фото,
+комментарий администратора при согласовании/отклонении заявки.
 """
 
 import os
@@ -49,18 +50,16 @@ db.execute("""
 """)
 db.commit()
 
-cols = [r[1] for r in db.execute("PRAGMA table_info(requests)").fetchall()]
-if "photo" not in cols:
-    db.execute("ALTER TABLE requests ADD COLUMN photo TEXT")
-    db.commit()
-cols = [r[1] for r in db.execute("PRAGMA table_info(requests)").fetchall()]
-if "urgency" not in cols:
-    db.execute("ALTER TABLE requests ADD COLUMN urgency TEXT DEFAULT 'обычная'")
-    db.commit()
-cols = [r[1] for r in db.execute("PRAGMA table_info(requests)").fetchall()]
-if "creator" not in cols:
-    db.execute("ALTER TABLE requests ADD COLUMN creator INTEGER")
-    db.commit()
+def _add_column(table, column, decl):
+    cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()]
+    if column not in cols:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        db.commit()
+
+_add_column("requests", "photo", "TEXT")
+_add_column("requests", "urgency", "TEXT DEFAULT 'обычная'")
+_add_column("requests", "creator", "INTEGER")
+_add_column("requests", "admin_comment", "TEXT")
 
 # ---------- VK ----------
 print("Стартовая проверка:")
@@ -262,14 +261,33 @@ def handle_admin_command(admin_id, payload):
         if not row:
             send(admin_id, f"Заявка №{req_id} не найдена.", admin_keyboard())
             return
-        new_status = "согласована" if cmd == "approve" else "отклонена"
-        db.execute("UPDATE requests SET status=? WHERE id=?", (new_status, req_id))
-        db.commit()
-        send(admin_id, f"Заявка №{req_id}: {new_status}.", admin_keyboard())
-        try:
-            send(row[0], f"Ваша заявка №{req_id} ({row[2]} x{row[3]}) — {new_status}.")
-        except Exception:
-            pass
+        STATE[admin_id] = {
+            "type": "decision", "step": "comment",
+            "req_id": req_id,
+            "decision": "согласована" if cmd == "approve" else "отклонена",
+            "req_user": row[0], "item": row[2], "qty": row[3],
+        }
+        send(admin_id,
+             f"Заявка №{req_id} ({row[2]} x{row[3]}): {('согласовать' if cmd == 'approve' else 'отклонить')}.\n"
+             f"Введите комментарий для сотрудника (например: «товар списан, утилизируйте»)\n"
+             f"или напишите «без комментария».\n(Отменить решение: «отмена»)")
+
+
+def finish_decision(admin_id, comment_text):
+    """Применяет решение админа и уведомляет сотрудника."""
+    st = STATE.get(admin_id, {})
+    req_id = st.get("req_id")
+    decision = st.get("decision")
+    db.execute("UPDATE requests SET status=?, admin_comment=? WHERE id=?",
+               (decision, comment_text or None, req_id))
+    db.commit()
+    tail = f"\n\n💬 Комментарий администратора: {comment_text}" if comment_text else ""
+    send(admin_id, f"Заявка №{req_id}: {decision}.", admin_keyboard())
+    try:
+        send(st["req_user"],
+             f"Ваша заявка №{req_id} ({st['item']} x{st['qty']}) — {decision}.{tail}")
+    except Exception:
+        pass
 
 
 def handle_message(user_id, text, payload, obj):
@@ -311,7 +329,7 @@ def handle_message(user_id, text, payload, obj):
         return
     if cmd == "my":
         rows = db.execute(
-            "SELECT id, type, item, qty, status, photo, urgency FROM requests "
+            "SELECT id, type, item, qty, status, photo, urgency, admin_comment FROM requests "
             "WHERE user_id=? AND type!='info_request' ORDER BY id DESC LIMIT 20",
             (user_id,),
         ).fetchall()
@@ -323,7 +341,10 @@ def handle_message(user_id, text, payload, obj):
         lines = []
         for r in rows:
             mark = " 📷" if r[5] else ""
-            lines.append(f"№{r[0]}{mark} | {urgency_label(r[6])} | {human_type(r[1])} | {r[2]} x{r[3]} — {r[4]}")
+            line = f"№{r[0]}{mark} | {urgency_label(r[6])} | {human_type(r[1])} | {r[2]} x{r[3]} — {r[4]}"
+            if r[7]:
+                line += f"\n   💬 {r[7][:150]}"
+            lines.append(line)
         for r in inforeq_rows:
             lines.append(f"№{r[0]} | {urgency_label(r[3])} | Запрос информации | {r[2]}")
         if not lines:
@@ -370,7 +391,14 @@ def handle_message(user_id, text, payload, obj):
     if st:
         if text.lower() == "отмена":
             STATE.pop(user_id)
-            send(user_id, "Отменено.", main_menu() if not is_admin(user_id) else admin_keyboard())
+            send(user_id, "Отменено.", admin_keyboard() if is_admin(user_id) else main_menu())
+            return
+
+        # --- Решение по заявке: комментарий ---
+        if st["type"] == "decision" and st["step"] == "comment":
+            comment = None if text.lower() == "без комментария" else text[:500]
+            STATE.pop(user_id)
+            finish_decision(user_id, comment)
             return
 
         # --- Админ создаёт запрос информации ---
