@@ -106,7 +106,7 @@ REPORT_TIME = (17, 0)
 
 # Погрузчики: раз в N дней, начиная с даты ниже. Меняете дату — сдвигается весь график.
 FORKLIFT_PERIOD_DAYS = 10
-FORKLIFT_FIRST_DATE = "2026-12-07"
+FORKLIFT_FIRST_DATE = "2026-12-05"
 
 # ---------- База данных ----------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
