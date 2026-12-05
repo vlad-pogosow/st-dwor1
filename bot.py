@@ -10,8 +10,9 @@
 блокировка сотрудников, карточки обращений в админ-панели,
 фото в карточках через пересылку, напоминания о неотвеченных запросах,
 утренние фото склада и обязательная проверка погрузчиков с контролем
-сдачи, слоты по городам, заявки на обслуживание техники.
-Версия: 3.18.1
+сдачи, слоты по городам, заявки на обслуживание техники,
+пересылка фото-отчётов админам с подписью слота.
+Версия: 3.18.3
 """
 
 import os
@@ -106,7 +107,7 @@ REPORT_TIME = (17, 0)
 
 # Погрузчики: раз в N дней, начиная с даты ниже. Меняете дату — сдвигается весь график.
 FORKLIFT_PERIOD_DAYS = 10
-FORKLIFT_FIRST_DATE = "2026-12-07"
+FORKLIFT_FIRST_DATE = "2026-12-05"
 
 # ---------- База данных ----------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -372,7 +373,7 @@ def msk_now():
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.18.1 — фото-задачи по городам, обслуживание техники")
+print("  ВЕРСИЯ КОДА: 3.18.3 — фото-отчёты пересылаются админам по слотам")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -1724,7 +1725,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
                  admin_keyboard() if is_admin(user_id) else main_menu())
             return
 
-        # --- Сдача фото по задачам ---
+        # --- Сдача фото по задачам (каждое фото сразу уходит админам) ---
         if st.get("type") in ("photo_morning", "photo_forklift") and st.get("step") == "slot":
             photos = extract_photos(obj)
             if not photos:
@@ -1734,15 +1735,23 @@ def handle_message(user_id, text, payload, obj, msg_id):
                 return
             kind = st["kind"]
             idx = st["idx"]
-            save_photo_task(user_id, kind, st["slots"][idx], msg_id)
-            idx += 1
             total = len(st["slots"])
+            label = st["labels"][idx]
+            save_photo_task(user_id, kind, st["slots"][idx], msg_id)
+            notify_admins(
+                f"📷 Фото-отчёт ({photo_kind_label(kind)}) — слот {idx + 1}/{total}: {label}\n"
+                f"👤 vk.com/id{user_id} ({get_city(user_id) or 'город не указан'})\n"
+                f"📷 Фото — в пересланном сообщении.",
+                forward=[msg_id],
+            )
+            idx += 1
             if idx >= total:
                 pop_state(user_id)
                 send(user_id, "Спасибо! Все фото собраны ✅\nТак держать!", main_menu())
                 notify_admins(
-                    f"📷 Сданы все фото ({photo_kind_label(kind)}) — "
-                    f"vk.com/id{user_id} ({get_city(user_id) or 'город не указан'})"
+                    f"✅ Набор собран полностью ({photo_kind_label(kind)}) — "
+                    f"vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}), "
+                    f"всего {total} фото."
                 )
             else:
                 st["idx"] = idx
