@@ -8,8 +8,10 @@
 массовая рассылка с перезаливом фото от имени сообщества (с запасной
 пересылкой), проблемы с поступлением товара, обратная связь,
 блокировка сотрудников, карточки обращений в админ-панели,
-фото в карточках через пересылку, напоминания о неотвеченных запросах.
-Версия: 3.16.7
+фото в карточках через пересылку, напоминания о неотвеченных запросах,
+утренние фото склада и обязательная проверка погрузчиков с контролем
+сдачи, слоты по городам, заявки на обслуживание техники.
+Версия: 3.18.1
 """
 
 import os
@@ -50,6 +52,61 @@ DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "warehouse.db"))
 END_OFFSET_MIN = 30
 
 CITIES = ["Ярославль", "Рыбинск"]
+
+# ---------- Фото-задачи ----------
+# Утренние фото склада по городам: Рыбинск — 4 бокса, Ярославль — 1 бокс
+MORNING_SLOTS = {
+    "Рыбинск": [
+        ("territory_1", "Общая территория №1"),
+        ("territory_2", "Общая территория №2"),
+        ("box_1", "Бокс №1"),
+        ("box_2", "Бокс №2"),
+        ("box_3", "Бокс №3"),
+        ("box_4", "Бокс №4"),
+    ],
+    "Ярославль": [
+        ("territory_1", "Общая территория №1"),
+        ("territory_2", "Общая территория №2"),
+        ("box_1", "Бокс №1"),
+    ],
+}
+
+def morning_slots_for(city):
+    return MORNING_SLOTS.get(city) or MORNING_SLOTS["Рыбинск"]
+
+# Погрузчики по городам: Рыбинск — 2 шт., Ярославль — 1 шт.
+FORKLIFT_SLOTS = {
+    "Рыбинск": [
+        ("fork1", "Погрузчик №1 — общий вид"),
+        ("fork2", "Погрузчик №2 — общий вид"),
+        ("tire1_1", "Погрузчик №1 — колесо 1"),
+        ("tire1_2", "Погрузчик №1 — колесо 2"),
+        ("tire1_3", "Погрузчик №1 — колесо 3"),
+        ("tire1_4", "Погрузчик №1 — колесо 4"),
+        ("tire2_1", "Погрузчик №2 — колесо 1"),
+        ("tire2_2", "Погрузчик №2 — колесо 2"),
+        ("tire2_3", "Погрузчик №2 — колесо 3"),
+        ("tire2_4", "Погрузчик №2 — колесо 4"),
+    ],
+    "Ярославль": [
+        ("fork1", "Погрузчик №1 — общий вид"),
+        ("tire1_1", "Погрузчик №1 — колесо 1"),
+        ("tire1_2", "Погрузчик №1 — колесо 2"),
+        ("tire1_3", "Погрузчик №1 — колесо 3"),
+        ("tire1_4", "Погрузчик №1 — колесо 4"),
+    ],
+}
+
+def forklift_slots_for(city):
+    return FORKLIFT_SLOTS.get(city) or FORKLIFT_SLOTS["Рыбинск"]
+
+# Часы напоминаний (МСК) и вечерней сводки админам
+REMIND_TIMES = [(10, 0), (14, 0)]
+REPORT_TIME = (17, 0)
+
+# Погрузчики: раз в N дней, начиная с даты ниже. Меняете дату — сдвигается весь график.
+FORKLIFT_PERIOD_DAYS = 10
+FORKLIFT_FIRST_DATE = "2026-12-07"
 
 # ---------- База данных ----------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -100,6 +157,20 @@ db.commit()
 
 # Журнал рассылок (чтобы не отправлять дважды)
 db.execute("CREATE TABLE IF NOT EXISTS sched_log (day TEXT, kind TEXT, PRIMARY KEY (day, kind))")
+db.commit()
+
+# Фото-задачи: сдачи и отказы
+db.execute("""CREATE TABLE IF NOT EXISTS photo_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT, kind TEXT, user_id INTEGER, slot TEXT,
+    msg_id INTEGER, ts TEXT,
+    UNIQUE (day, kind, user_id, slot)
+)""")
+db.commit()
+db.execute("""CREATE TABLE IF NOT EXISTS photo_declines (
+    day TEXT, kind TEXT, user_id INTEGER,
+    PRIMARY KEY (day, kind, user_id)
+)""")
 db.commit()
 
 db_lock = threading.Lock()
@@ -211,6 +282,73 @@ def mark_sent(day, kind):
         except Exception:
             pass
 
+def save_photo_task(user_id, kind, slot, msg_id):
+    day = msk_now().strftime("%Y-%m-%d")
+    with db_lock:
+        db.execute(
+            "INSERT OR IGNORE INTO photo_tasks (day, kind, user_id, slot, msg_id, ts) "
+            "VALUES (?,?,?,?,?,?)",
+            (day, kind, user_id, slot, msg_id, msk_now().isoformat()),
+        )
+        db.commit()
+
+def photo_done_count(day, kind, user_id):
+    with db_lock:
+        row = db.execute(
+            "SELECT COUNT(*) FROM photo_tasks WHERE day=? AND kind=? AND user_id=?",
+            (day, kind, user_id),
+        ).fetchone()
+    return row[0]
+
+def save_photo_decline(day, kind, user_id):
+    with db_lock:
+        db.execute(
+            "INSERT OR IGNORE INTO photo_declines (day, kind, user_id) VALUES (?,?,?)",
+            (day, kind, user_id),
+        )
+        db.commit()
+
+def photo_declined(day, kind, user_id):
+    with db_lock:
+        row = db.execute(
+            "SELECT 1 FROM photo_declines WHERE day=? AND kind=? AND user_id=?",
+            (day, kind, user_id),
+        ).fetchone()
+    return row is not None
+
+def photo_missing(day, kind):
+    """Активные сотрудники без полного набора фото и без отказа."""
+    result = []
+    for uid in all_users():
+        if is_admin(uid):
+            continue
+        if photo_declined(day, kind, uid):
+            continue
+        if kind == "morning":
+            total = len(morning_slots_for(get_city(uid)))
+        else:
+            total = len(forklift_slots_for(get_city(uid)))
+        if photo_done_count(day, kind, uid) < total:
+            result.append((uid, get_city(uid)))
+    return result
+
+def is_forklift_day(day):
+    """День проверки погрузчиков; если срок выпал на воскресенье — перенос на следующий день."""
+    try:
+        d = datetime.strptime(day, "%Y-%m-%d").date()
+        base = datetime.strptime(FORKLIFT_FIRST_DATE, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    delta = (d - base).days
+    if delta < 0:
+        return False
+    if delta % FORKLIFT_PERIOD_DAYS == 0 and d.weekday() != 6:
+        return True
+    # перенос с воскресенья на понедельник
+    prev = d - timedelta(days=1)
+    pd_ = (prev - base).days
+    return (pd_ >= 0 and pd_ % FORKLIFT_PERIOD_DAYS == 0 and prev.weekday() == 6)
+
 # ---------- Время и график ----------
 try:
     from zoneinfo import ZoneInfo
@@ -234,8 +372,7 @@ def msk_now():
 
 # ---------- VK ----------
 print("Стартовая проверка:")
-print("  ВЕРСИЯ КОДА: 3.16.7 — рассылка с фото (перезалив + запасная пересылка),")
-print("                напоминания о неотвеченных запросах")
+print("  ВЕРСИЯ КОДА: 3.18.1 — фото-задачи по городам, обслуживание техники")
 print("  VK_TOKEN задан:", "да" if VK_TOKEN else "НЕТ — проверьте переменные окружения!")
 print("  VK_GROUP_ID:", GROUP_ID if GROUP_ID else "0 — НЕ задан!")
 print("  ADMIN_IDS:", ADMIN_IDS or "пусто")
@@ -275,8 +412,9 @@ def main_menu():
          _btn("💬 Задать вопрос", {"cmd": "question"}, "secondary")],
         [_btn("📋 Мои заявки", {"cmd": "my"}),
          _btn("🗣 Обратная связь", {"cmd": "feedback"}, "secondary")],
-        [_btn("⚙️ Админ-панель", {"cmd": "admin"}, "secondary"),
+        [_btn("🔧 Обслуживание техники", {"cmd": "maintenance"}, "negative"),
          _btn("❓ Помощь", {"cmd": "help"}, "primary")],
+        [_btn("⚙️ Админ-панель", {"cmd": "admin"}, "secondary")],
     ]}
 
 
@@ -342,6 +480,26 @@ def rating_keyboard():
     ]}
 
 
+def photo_task_keyboard(kind, done=0):
+    label = "📷 Продолжить сдачу" if done > 0 else "📷 Сдать фото"
+    return {"one_time": True, "buttons": [
+        [_btn(label, {"cmd": "startphotos", "kind": kind}, "positive")],
+        [_btn("🙈 Не моя смена", {"cmd": "notmine", "kind": kind}, "secondary")],
+    ]}
+
+
+def maintenance_keyboard(user_id):
+    city = get_city(user_id)
+    row = [_btn("🚜 Погрузчик №1", {"cmd": "mainttech", "val": "Погрузчик №1"}, "primary")]
+    if city == "Рыбинск":
+        row.append(_btn("🚜 Погрузчик №2", {"cmd": "mainttech", "val": "Погрузчик №2"}, "primary"))
+    return {"one_time": True, "buttons": [
+        row,
+        [_btn("📦 Другая техника", {"cmd": "mainttech", "val": "Другая техника"}, "secondary"),
+         _btn("↩️ Отмена", {"cmd": "cancel"}, "negative")],
+    ]}
+
+
 def count_pending():
     with db_lock:
         row = db.execute(
@@ -366,6 +524,14 @@ def count_intake():
     return row[0]
 
 
+def count_maintenance():
+    with db_lock:
+        row = db.execute(
+            "SELECT COUNT(*) FROM requests WHERE type='maintenance' "
+            "AND status='на рассмотрении'").fetchone()
+    return row[0]
+
+
 def admin_keyboard():
     buttons = [
         [
@@ -374,7 +540,7 @@ def admin_keyboard():
         ],
         [
             _btn(f"📥 Поступления ({count_intake()})", {"cmd": "intakelist"}, "secondary"),
-            _btn("🗣 Обратная связь", {"cmd": "fblist"}, "secondary"),
+            _btn(f"🔧 Обслуживание ({count_maintenance()})", {"cmd": "maintlist"}, "secondary"),
         ],
         [
             _btn("✉️ Запрос информации", {"cmd": "inforeq"}, "secondary"),
@@ -533,8 +699,12 @@ ONBOARDING_AFTER_CITY = (
     "💬 Задать вопрос — напишете вопрос, администратор ответит вам здесь же.\n"
     "🗣 Обратная связь — ваши идеи и замечания. Это нужно для улучшения "
     "работы, каждое сообщение админы видят и читают.\n"
-    "📋 Мои заявки — статусы всех ваших обращений.\n\n"
-    "На любом шаге есть кнопка «↩️ Отмена». Если что непонятно — «❓ Помощь»."
+    "📋 Мои заявки — статусы всех ваших обращений.\n"
+    "🔧 Обслуживание техники — если техника требует ремонта или ТО, "
+    "оформите заявку: выберите технику, опишите проблему, приложите фото.\n\n"
+    "На любом шаге есть кнопка «↩️ Отмена». Если что непонятно — «❓ Помощь».\n\n"
+    "По утрам я буду просить фото склада, а раз в 10 дней — фото погрузчиков "
+    "и давления в шинах. Это обязательные проверки."
 )
 
 def is_admin(user_id):
@@ -553,7 +723,8 @@ def human_type(t):
     return {"writeoff": "Списание", "supply": "Расходники", "question": "Вопрос",
             "info_request": "Запрос информации",
             "intake": "Проблема с поступлением",
-            "feedback": "Обратная связь"}.get(t, t)
+            "feedback": "Обратная связь",
+            "maintenance": "Обслуживание техники"}.get(t, t)
 
 def urgency_label(u):
     return {"обычная": "⚪ обычная", "срочная": "🔶 срочная",
@@ -567,12 +738,18 @@ HELP_TEXT = (
     "📥 Проблема с поступлением — если принимаемый товар пришёл с "
     "расхождениями, недостачей или повреждениями, опишите проблему "
     "(и приложите фото, если есть) — админы узнают сразу.\n\n"
+    "🔧 Обслуживание техники — если техника требует ремонта или ТО, "
+    "оформите заявку: выберите технику, опишите проблему, приложите фото.\n\n"
     "💬 Задать вопрос — напишите вопрос, я передам его администратору, "
     "а ответ пришлю вам сюда.\n\n"
     "🗣 Обратная связь — ваши идеи, замечания и пожелания. Эта информация "
     "нужна для улучшения работы — всё читается и учитывается.\n\n"
     "📋 Мои заявки — здесь видно статус каждого обращения и комментарии "
     "администратора. Неотвеченные запросы информации можно открыть кнопкой ниже.\n\n"
+    "📷 Фото-задачи — каждое утро я прошу фото склада (общие территории "
+    "и боксы), а раз в 10 дней — фото погрузчиков и давления в шинах "
+    "каждого колеса. Сдача по шагам, кнопкой «📷 Сдать фото». Если сегодня "
+    "не ваша смена или вы не работник склада — кнопка «🙈 Не моя смена».\n\n"
     "🏙 Город выбирается при знакомстве. Если нужно сменить — обратитесь "
     "к администратору.\n\n"
     "↩️ На любом шаге есть кнопка «Отмена» — нажмите её, и я всё сброшу."
@@ -700,6 +877,35 @@ def show_intake_list(admin_id):
     send(admin_id, text, kb)
 
 
+def show_maintenance_list(admin_id):
+    rows = db.execute(
+        "SELECT id, reason, user_id, photo, status, item FROM requests "
+        "WHERE type='maintenance' ORDER BY id DESC LIMIT 10"
+    ).fetchall()
+    if not rows:
+        send(admin_id, "Заявок на обслуживание техники пока не было.", admin_keyboard())
+        return
+    lines = []
+    open_ids = []
+    for r in rows:
+        mark = " 📷" if r[3] else ""
+        lines.append(f"🔧 №{r[0]}{mark} · {r[5]} · {status_label(r[4])} · vk.com/id{r[2]}\n"
+                     f"💬 {r[1][:120]}")
+        if r[4] == "на рассмотрении":
+            open_ids.append(r[0])
+    kb = {"one_time": False, "buttons": [
+        [_btn(f"👁 №{rid}", {"cmd": "card", "id": rid, "back": "maint"}, "secondary")
+         for rid in chunk]
+        for chunk in chunks(open_ids, 3) if chunk
+    ] + [back_to_menu_row()]}
+    text = "🔧 Заявки на обслуживание техники:\n\n" + "\n\n".join(lines)
+    if open_ids:
+        text += "\n\nОткрытые — кнопками «👁 №N» ниже."
+    else:
+        text += "\n\nОткрытых заявок нет."
+    send(admin_id, text, kb)
+
+
 def show_questions_list(admin_id):
     rows = db.execute(
         "SELECT id, reason, user_id, urgency FROM requests "
@@ -781,8 +987,13 @@ def show_request_card(admin_id, req_id, backto="pending"):
         buttons.append([
             _btn("✅ Обработано", {"cmd": "intakedone", "id": req_id}, "positive"),
         ])
+    if rtype == "maintenance" and status == "на рассмотрении":
+        buttons.append([
+            _btn("✅ Обработано", {"cmd": "maintdone", "id": req_id}, "positive"),
+        ])
     back_label = {"pending": "к заявкам", "intake": "к поступлениям",
-                  "fb": "к обратной связи", "questions": "к вопросам"}.get(backto, "к списку")
+                  "fb": "к обратной связи", "questions": "к вопросам",
+                  "maint": "к обслуживанию"}.get(backto, "к списку")
     buttons.append([_btn(f"↩️ {back_label}", {"cmd": "cardback", "val": backto}, "secondary")])
     kb = {"one_time": True, "buttons": buttons}
     if orig_msg_id:
@@ -823,6 +1034,11 @@ def handle_admin_command(admin_id, payload):
             send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
             return
         show_intake_list(admin_id)
+    elif cmd == "maintlist":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        show_maintenance_list(admin_id)
     elif cmd == "questions":
         if not is_admin(admin_id):
             send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
@@ -845,6 +1061,8 @@ def handle_admin_command(admin_id, payload):
         backto = payload.get("val", "pending")
         if backto == "intake":
             show_intake_list(admin_id)
+        elif backto == "maint":
+            show_maintenance_list(admin_id)
         elif backto == "fb":
             show_feedback_list(admin_id)
         elif backto == "questions":
@@ -870,6 +1088,25 @@ def handle_admin_command(admin_id, payload):
         try:
             send(row[0], f"✅ Ваша проблема с поступлением товара №{req_id} обработана "
                          f"администратором. Спасибо за внимательность!")
+        except Exception as e:
+            print(f"  Не удалось уведомить сотрудника: {e}")
+    elif cmd == "maintdone":
+        if not is_admin(admin_id):
+            send(admin_id, "⚙️ Админ-панель доступна только администраторам.")
+            return
+        req_id = payload.get("id")
+        row = db.execute(
+            "SELECT user_id, item FROM requests WHERE id=? AND type='maintenance'",
+            (req_id,)).fetchone()
+        if not row:
+            send(admin_id, f"Заявка №{req_id} не нашлась.", admin_keyboard())
+            return
+        with db_lock:
+            db.execute("UPDATE requests SET status='обработана' WHERE id=?", (req_id,))
+            db.commit()
+        send(admin_id, f"Готово! Обслуживание №{req_id} отмечено обработанным.", admin_keyboard())
+        try:
+            send(row[0], f"✅ Ваша заявка на обслуживание «{row[1]}» №{req_id} обработана.")
         except Exception as e:
             print(f"  Не удалось уведомить сотрудника: {e}")
     elif cmd == "userlist":
@@ -1051,6 +1288,77 @@ def send_menu(user_id, prefix="Выберите действие 👇"):
     send(user_id, prefix + reminder, kb)
 
 
+def photo_kind_label(kind):
+    return "утренние фото склада" if kind == "morning" else "фото погрузчиков и шин"
+
+
+def send_photo_task(user_id, kind, remind=False):
+    day = msk_now().strftime("%Y-%m-%d")
+    total = (len(morning_slots_for(get_city(user_id))) if kind == "morning"
+             else len(forklift_slots_for(get_city(user_id))))
+    done = photo_done_count(day, kind, user_id)
+    if done >= total:
+        return
+    if kind == "morning":
+        if remind:
+            text = (f"⏰ Напоминание: фото склада ещё не сданы ({done} из {total}).\n"
+                    f"Нажмите «📷 Сдать фото» — я проведу по шагам.")
+        else:
+            text = ("🌅 Доброе утро! Сегодня нужно прислать фото склада:\n"
+                    f"• общие территории и боксы — всего {total} фото.\n\n"
+                    "Нажмите «📷 Сдать фото» — я проведу по шагам.\n\n"
+                    "Если сегодня не ваша смена или вы не работник склада — кнопка ниже 👇")
+    else:
+        if remind:
+            text = (f"⏰ Напоминание: фото погрузчиков и давления в шинах не сданы "
+                    f"({done} из {total}). Это обязательная проверка.\n"
+                    f"Нажмите «📷 Сдать фото».")
+        else:
+            text = ("🚜 Сегодня обязательная проверка погрузчиков (раз в 10 дней):\n"
+                    f"• общие фото и давление в шинах каждого колеса — всего {total} фото;\n\n"
+                    "Нажмите «📷 Сдать фото» — я проведу по шагам.\n\n"
+                    "Если сегодня не ваша смена или вы не работник склада — кнопка ниже 👇")
+    send(user_id, text, photo_task_keyboard(kind, done=done))
+
+
+def start_photo_flow(user_id, kind):
+    slots = (morning_slots_for(get_city(user_id)) if kind == "morning"
+             else forklift_slots_for(get_city(user_id)))
+    set_state(user_id, {"type": f"photo_{kind}", "step": "slot", "idx": 0,
+                        "slots": [s[0] for s in slots],
+                        "labels": [s[1] for s in slots],
+                        "kind": kind})
+    send(user_id,
+         f"📷 Начинаем: {photo_kind_label(kind)}.\n"
+         f"Слот 1 из {len(slots)}: {slots[0][1]}.\n\n"
+         f"Прикрепите фото к сообщению (скрепка 📎).",
+         cancel_kb([_btn("🙈 Не моя смена", {"cmd": "notmine", "kind": kind}, "secondary")]))
+
+
+def photo_report_text(day):
+    lines = [f"📋 Контроль фото за {datetime.strptime(day, '%Y-%m-%d').strftime('%d.%m.%Y')}:"]
+
+    def kind_line(kind, title):
+        missing = photo_missing(day, kind)
+        if not missing:
+            return f"\n{title}: все сдали или отказались ✅"
+        by_city = {}
+        for uid, city in missing:
+            by_city.setdefault(city or "город не указан", []).append(uid)
+        block = f"\n{title} — НЕ СДАНО:"
+        for city, uids in by_city.items():
+            block += f"\n  {city}: " + ", ".join(f"vk.com/id{u}" for u in uids)
+        return block
+
+    lines.append(kind_line("morning", "🌅 Фото склада"))
+    if is_forklift_day(day):
+        lines.append(kind_line("forklift", "🚜 Погрузчики и шины"))
+        return "\n".join(lines)
+    if "НЕ СДАНО" in "\n".join(lines):
+        return "\n".join(lines)
+    return None  # всё чисто — сводку не шлём
+
+
 def handle_message(user_id, text, payload, obj, msg_id):
     cmd = payload.get("cmd") if payload else None
     print(f"Входящее: user={user_id} cmd={cmd} text={text[:60]!r} msg_id={msg_id}")
@@ -1145,6 +1453,22 @@ def handle_message(user_id, text, payload, obj, msg_id):
             notify_admins(
                 f"📨 Ответ на запрос информации №{req_id} от vk.com/id{user_id}:\n\n{st['text']}"
             )
+        elif st and st.get("type") == "maintenance" and st.get("step") == "photo":
+            pop_state(user_id)
+            req_id = save_request(user_id, "maintenance", st["item"], 0, st["reason"],
+                                  photo=None, urgency="срочная", status="на рассмотрении")
+            send(user_id, f"Заявка №{req_id} отправлена ✅ Админы уже видят её.",
+                 main_menu())
+            notify_admins(
+                f"🔧 Требуется техническое обслуживание! Заявка №{req_id} "
+                f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n"
+                f"🚜 {st['item']}\n💬 {st['reason'][:300]}\n(без фото)",
+                keyboard={"one_time": False, "buttons": [
+                    [_btn(f"👁 Карточка №{req_id}",
+                          {"cmd": "card", "id": req_id, "back": "maint"}, "secondary")],
+                    back_to_menu_row(),
+                ]},
+            )
         else:
             send(user_id, "Выберите действие 👇", main_menu())
         return
@@ -1168,6 +1492,44 @@ def handle_message(user_id, text, payload, obj, msg_id):
         else:
             send(user_id, "Начните рассылку через «⚙️ Админ-панель» → «📣 Рассылка».",
                  admin_keyboard())
+        return
+
+    # --- Начало сдачи фото (перезаписывает только фото-состояние) ---
+    if cmd == "startphotos":
+        kind = payload.get("kind", "morning")
+        if kind not in ("morning", "forklift"):
+            kind = "morning"
+        start_photo_flow(user_id, kind)
+        return
+
+    # --- Отказ: не моя смена / не работник склада ---
+    if cmd == "notmine":
+        kind = payload.get("kind", "morning")
+        if kind not in ("morning", "forklift"):
+            kind = "morning"
+        save_photo_decline(msk_now().strftime("%Y-%m-%d"), kind, user_id)
+        st = get_state(user_id)
+        if st and st.get("type") in ("photo_morning", "photo_forklift"):
+            pop_state(user_id)
+        send(user_id, "Понял, отметил: сегодня фото сдаёт кто-то другой 🙂",
+             main_menu())
+        return
+
+    # --- Обслуживание техники ---
+    if cmd == "maintenance":
+        set_state(user_id, {"type": "maintenance", "step": "tech"})
+        send(user_id, "🔧 Какая техника требует обслуживания?", maintenance_keyboard(user_id))
+        return
+    if cmd == "mainttech":
+        st = get_state(user_id)
+        if st and st.get("type") == "maintenance" and st.get("step") == "tech":
+            st["item"] = payload.get("val", "Другая техника")
+            st["step"] = "text"
+            set_state(user_id, st)
+            send(user_id, f"✍️ Опишите проблему с «{st['item']}»: что не так и когда заметили.",
+                 cancel_kb())
+        else:
+            send(user_id, "Начните через «🔧 Обслуживание техники» в меню.", main_menu())
         return
 
     # --- Кнопки, начинающие новый диалог (сбрасывают текущий) ---
@@ -1255,7 +1617,7 @@ def handle_message(user_id, text, payload, obj, msg_id):
                     f"{urgency_label(r[6])} · {human_type(r[1])}")
             if r[2] and r[2] != "-":
                 line += f"\n📦 {r[2]} × {r[3]}"
-            if r[1] in ("intake", "feedback") and r[8]:
+            if r[1] in ("intake", "feedback", "maintenance") and r[8]:
                 line += f"\n💬 {r[8][:150]}"
             if r[7]:
                 line += f"\n💬 Комментарий: {r[7][:150]}"
@@ -1280,7 +1642,8 @@ def handle_message(user_id, text, payload, obj, msg_id):
     # --- Кнопки админа ---
     if cmd in ("admin", "pending", "approve", "reject", "reply", "inforeq",
                "myinforeq", "userlist", "massmail", "cities", "manageusers",
-               "card", "cardback", "intakelist", "fblist", "questions", "intakedone"):
+               "card", "cardback", "intakelist", "fblist", "questions", "intakedone",
+               "maintlist", "maintdone"):
         handle_admin_command(user_id, payload)
         return
 
@@ -1361,6 +1724,36 @@ def handle_message(user_id, text, payload, obj, msg_id):
                  admin_keyboard() if is_admin(user_id) else main_menu())
             return
 
+        # --- Сдача фото по задачам ---
+        if st.get("type") in ("photo_morning", "photo_forklift") and st.get("step") == "slot":
+            photos = extract_photos(obj)
+            if not photos:
+                send(user_id, "Фото не увидел 🙂 Прикрепите снимок к сообщению (скрепка 📎).",
+                     cancel_kb([_btn("🙈 Не моя смена",
+                                     {"cmd": "notmine", "kind": st["kind"]}, "secondary")]))
+                return
+            kind = st["kind"]
+            idx = st["idx"]
+            save_photo_task(user_id, kind, st["slots"][idx], msg_id)
+            idx += 1
+            total = len(st["slots"])
+            if idx >= total:
+                pop_state(user_id)
+                send(user_id, "Спасибо! Все фото собраны ✅\nТак держать!", main_menu())
+                notify_admins(
+                    f"📷 Сданы все фото ({photo_kind_label(kind)}) — "
+                    f"vk.com/id{user_id} ({get_city(user_id) or 'город не указан'})"
+                )
+            else:
+                st["idx"] = idx
+                set_state(user_id, st)
+                send(user_id,
+                     f"Принято ✅ Слот {idx + 1} из {total}: {st['labels'][idx]}\n"
+                     f"Прикрепите следующее фото (скрепка 📎).",
+                     cancel_kb([_btn("🙈 Не моя смена",
+                                     {"cmd": "notmine", "kind": kind}, "secondary")]))
+            return
+
         # --- Массовая рассылка ---
         if st["type"] == "massmail":
             if st["step"] == "city":
@@ -1396,6 +1789,43 @@ def handle_message(user_id, text, payload, obj, msg_id):
                      f"({city if city != 'все' else 'все города'}) 📤\n{how}",
                      admin_keyboard())
                 return
+
+        # --- Обслуживание техники: текст ---
+        if st["type"] == "maintenance" and st["step"] == "text":
+            st["reason"] = text[:800]
+            st["step"] = "photo"
+            set_state(user_id, st)
+            send(user_id, "📷 Приложите фото проблемы (скрепка 📎) — оно поможет мастеру. "
+                          "Если фото нет — кнопка ниже.",
+                 cancel_kb([_btn("📨 Отправить без фото", {"cmd": "nophoto"}, "positive")]))
+            return
+        # --- Обслуживание техники: фото ---
+        if st["type"] == "maintenance" and st["step"] == "photo":
+            photos = extract_photos(obj)
+            photo = photos[0] if photos else None
+            if not photo:
+                send(user_id, "Прикрепите фото или отправьте без него — кнопкой ниже.",
+                     cancel_kb([_btn("📨 Отправить без фото", {"cmd": "nophoto"}, "positive")]))
+                return
+            pop_state(user_id)
+            req_id = save_request(user_id, "maintenance", st["item"], 0, st["reason"],
+                                  photo=photo, urgency="срочная", status="на рассмотрении",
+                                  msg_id=msg_id)
+            send(user_id, f"Заявка №{req_id} на обслуживание «{st['item']}» отправлена ✅\n"
+                          f"Админы уже видят её и отреагируют.", main_menu())
+            notify_admins(
+                f"🔧 Требуется техническое обслуживание! Заявка №{req_id} "
+                f"— vk.com/id{user_id} ({get_city(user_id) or 'город не указан'}):\n"
+                f"🚜 {st['item']}\n💬 {st['reason'][:300]}\n"
+                f"📷 Фото — во вложенном пересланном сообщении.",
+                forward=[msg_id],
+                keyboard={"one_time": False, "buttons": [
+                    [_btn(f"👁 Карточка №{req_id}",
+                          {"cmd": "card", "id": req_id, "back": "maint"}, "secondary")],
+                    back_to_menu_row(),
+                ]},
+            )
+            return
 
         # --- Управление доступом: выбор сотрудника ---
         if st["type"] == "manageusers" and st["step"] == "pick":
@@ -1707,6 +2137,40 @@ def scheduler_loop():
                     print(f"  Рассылка: конец рабочего дня {day} "
                           f"(за {END_OFFSET_MIN} мин до {end_h:02d}:{end_m:02d})")
                     broadcast(END_DAY_TEXT, rating_keyboard())
+                # --- Фото-задачи ---
+                if now >= start_t:
+                    if not was_sent(day, "photo_task"):
+                        mark_sent(day, "photo_task")
+                        print(f"  Рассылка: задача утренних фото {day}")
+                        for uid in all_users():
+                            if not is_admin(uid):
+                                send_photo_task(uid, "morning")
+                                time.sleep(0.4)
+                    if is_forklift_day(day) and not was_sent(day, "forklift_task"):
+                        mark_sent(day, "forklift_task")
+                        print(f"  Рассылка: задача фото погрузчиков {day}")
+                        for uid in all_users():
+                            if not is_admin(uid):
+                                send_photo_task(uid, "forklift")
+                                time.sleep(0.4)
+                    for i, (h, m) in enumerate(REMIND_TIMES, 1):
+                        rt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                        if now >= rt and not was_sent(day, f"photo_remind_{i}"):
+                            mark_sent(day, f"photo_remind_{i}")
+                            for uid, _ in photo_missing(day, "morning"):
+                                send_photo_task(uid, "morning", remind=True)
+                                time.sleep(0.4)
+                            if is_forklift_day(day):
+                                for uid, _ in photo_missing(day, "forklift"):
+                                    send_photo_task(uid, "forklift", remind=True)
+                                    time.sleep(0.4)
+                    rh, rm = REPORT_TIME
+                    rt = now.replace(hour=rh, minute=rm, second=0, microsecond=0)
+                    if now >= rt and not was_sent(day, "photo_report"):
+                        mark_sent(day, "photo_report")
+                        report = photo_report_text(day)
+                        if report:
+                            notify_admins(report)
         except Exception as e:
             print(f"  Ошибка планировщика: {e}")
         time.sleep(30)
