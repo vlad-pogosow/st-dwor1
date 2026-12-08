@@ -50,7 +50,7 @@ except Exception:
 DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "warehouse.db"))
 
 # За сколько минут до конца смены отправлять вечернее сообщение
-END_OFFSET_MIN = 30
+END_OFFSET_MIN = 15
 
 CITIES = ["Ярославль", "Рыбинск"]
 
@@ -2145,7 +2145,7 @@ def scheduler_loop():
                     mark_sent(day, "end")
                     print(f"  Рассылка: конец рабочего дня {day} "
                           f"(за {END_OFFSET_MIN} мин до {end_h:02d}:{end_m:02d})")
-                    broadcast(END_DAY_TEXT, rating_keyboard())
+                    broadcast(END_DAY_TEXT, keyboard=rating_keyboard())
                 # --- Фото-задачи ---
                 if now >= start_t:
                     if not was_sent(day, "photo_task"):
